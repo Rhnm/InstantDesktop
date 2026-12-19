@@ -1,0 +1,30 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build InstantDesktop (x64)
+        shell: pwsh
+        run: .\build.ps1 -Platform x64
+
+      - name: Run self-check
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\dist\InstantDesktop.exe -ArgumentList '--self-check' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstantDesktop-x64
+          path: dist/InstantDesktop.exe
