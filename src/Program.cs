@@ -5,59 +5,39 @@ using System.Windows.Forms;
 
 namespace InstantDesktop
 {
+    /// <summary>
+    /// Application entry point.
+    /// Parses CLI flags (--debug, --self-check), ensures only one copy runs at a time,
+    /// registers crash-safe animation recovery, and starts the hook + tray icon.
+    /// </summary>
     internal static class Program
     {
         [STAThread]
         private static int Main(string[] args)
         {
-            bool debugFlag = false;
-            bool selfCheck = false;
-
-            if (args != null)
-            {
-                foreach (string arg in args)
-                {
-                    if (string.Equals(arg, "--debug", StringComparison.OrdinalIgnoreCase))
-                    {
-                        debugFlag = true;
-                    }
-                    else if (string.Equals(arg, "--self-check", StringComparison.OrdinalIgnoreCase))
-                    {
-                        selfCheck = true;
-                    }
-                }
-            }
+            bool debugFlag = HasFlag(args, "--debug");
+            bool selfCheck = HasFlag(args, "--self-check");
 
             if (selfCheck)
             {
-                int size = NativeMethods.InputSize;
-                int expected = (IntPtr.Size == 8) ? 40 : 28;
-                Console.WriteLine("InstantDesktop self-check: arch=" + (IntPtr.Size * 8) + "-bit INPUT_SIZE=" + size + " expected=" + expected);
-                return (size == expected) ? 0 : 1;
+                return RunSelfCheck();
             }
 
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, "Local\\InstantDesktop_SingleInstance", out createdNew))
+            // Prevent accidentally launching two copies that would fight over keyboard hooks.
+            bool isFirstInstance;
+            using (Mutex singleInstance = new Mutex(true, AppInfo.MutexName, out isFirstInstance))
             {
-                if (!createdNew) return 0;
+                if (!isFirstInstance) return 0;
 
                 AppConfig config = AppConfig.Load();
                 if (debugFlag) config.DebugLogging = true;
 
                 using (AsyncLogger logger = new AsyncLogger(config.DebugLogging))
                 {
-                    logger.Info("Starting InstantDesktop v2.0 PID=" + Process.GetCurrentProcess().Id + " INPUT_SIZE=" + NativeMethods.InputSize);
+                    logger.Info(string.Format("Starting {0} v{1} PID={2} INPUT_SIZE={3}",
+                        AppInfo.Name, AppInfo.Version, Process.GetCurrentProcess().Id, NativeMethods.InputSize));
 
-                    AppDomain.CurrentDomain.UnhandledException += (s, e) =>
-                    {
-                        KeyboardHookEngine.SetClientAreaAnimation(true, config.ExplorerOnlyNotify);
-                        logger.Info("UnhandledException: " + e.ExceptionObject);
-                    };
-
-                    AppDomain.CurrentDomain.ProcessExit += (s, e) =>
-                    {
-                        KeyboardHookEngine.SetClientAreaAnimation(true, config.ExplorerOnlyNotify);
-                    };
+                    RegisterSafetyHandlers(config, logger);
 
                     using (KeyboardHookEngine engine = new KeyboardHookEngine(config, logger))
                     {
@@ -65,7 +45,7 @@ namespace InstantDesktop
                         {
                             MessageBox.Show(
                                 "Failed to install keyboard hook (Win32 error " + engine.LastHookError + ").",
-                                "InstantDesktop",
+                                AppInfo.Name,
                                 MessageBoxButtons.OK,
                                 MessageBoxIcon.Error);
                             return 1;
@@ -77,7 +57,46 @@ namespace InstantDesktop
                     }
                 }
             }
+
             return 0;
+        }
+
+        private static bool HasFlag(string[] args, string flagName)
+        {
+            if (args == null) return false;
+            foreach (string arg in args)
+            {
+                if (string.Equals(arg, flagName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Quick CI/developer check that verifies SendInput's struct size matches Windows' ABI.
+        private static int RunSelfCheck()
+        {
+            int actualSize = NativeMethods.InputSize;
+            int expectedSize = (IntPtr.Size == 8) ? 40 : 28;
+            Console.WriteLine(string.Format("{0} v{1} self-check: arch={2}-bit INPUT_SIZE={3} expected={4}",
+                AppInfo.Name, AppInfo.Version, IntPtr.Size * 8, actualSize, expectedSize));
+            return (actualSize == expectedSize) ? 0 : 1;
+        }
+
+        // Guarantees Windows' app animation flag is restored even on crashes or forced exits.
+        private static void RegisterSafetyHandlers(AppConfig config, AsyncLogger logger)
+        {
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                KeyboardHookEngine.SetClientAreaAnimation(true, config.ExplorerOnlyNotify);
+                logger.Info("UnhandledException: " + e.ExceptionObject);
+            };
+
+            AppDomain.CurrentDomain.ProcessExit += delegate
+            {
+                KeyboardHookEngine.SetClientAreaAnimation(true, config.ExplorerOnlyNotify);
+            };
         }
     }
 }

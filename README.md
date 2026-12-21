@@ -68,6 +68,17 @@ RestoreDelayMs=280
 DebugLogging=false
 ```
 
+## Code Map (Beginner Reading Order)
+
+The entire app is 6 small C# files under `src/` (no external libraries). Read them in this order to understand how everything works:
+
+1. [`src/Program.cs`](src/Program.cs) — Entry point: parses `--debug` / `--self-check`, prevents duplicate instances, and sets up crash-safe animation recovery.
+2. [`src/NativeMethods.cs`](src/NativeMethods.cs) — `AppInfo` constants (`Name`, `Version`) plus all documented Win32 API imports, key codes, and small helpers (`IsKeyDown`, `CreateKeyInput`, `SendKeys`).
+3. [`src/Config.cs`](src/Config.cs) — Reads/writes plain-text `%AppData%\InstantDesktop\config.ini` settings with safe defaults.
+4. [`src/AsyncLogger.cs`](src/AsyncLogger.cs) — Optional background queue logger so debug logging never blocks keystrokes.
+5. [`src/KeyboardHookEngine.cs`](src/KeyboardHookEngine.cs) — The core engine: `HookCallback` routes keys into small, readable handlers for `Win + Tab` → `Alt + Tab` and instant desktop switching (`Ctrl + Win + Left/Right`, `Win + < / >`).
+6. [`src/TrayAppContext.cs`](src/TrayAppContext.cs) — Draws the tray icon, wires up the menu toggles, manages `Start with Windows`, and resets/re-hooks on lock screen or wake from sleep.
+
 ## Compatibility Notes
 
 - **Works with PowerToys Keyboard Manager:** If you remap `Win = Cmd` in PowerToys, **InstantDesktop** handles `Win + Tab` and `Win + < / >` directly so you keep smooth hold-and-cycle switching without PowerToys' one-shot remap limitations.

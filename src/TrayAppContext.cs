@@ -7,24 +7,25 @@ using Microsoft.Win32;
 
 namespace InstantDesktop
 {
+    /// <summary>
+    /// Manages the Windows system-tray icon, context menu, startup toggle,
+    /// and system events (lock screen, wake from sleep, exit).
+    /// Runs without showing any main window.
+    /// </summary>
     internal sealed class TrayAppContext : ApplicationContext
     {
-        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string AppName = "InstantDesktop";
-
         private readonly AppConfig _config;
         private readonly AsyncLogger _logger;
         private readonly KeyboardHookEngine _engine;
-        private readonly Control _uiMarshal;
 
+        // Hidden control used solely to update the menu text safely on the UI thread.
+        private readonly Control _uiThreadHandle;
+
+        private readonly ContextMenuStrip _menu;
         private readonly NotifyIcon _trayIcon;
         private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _enabledItem;
-        private readonly ToolStripMenuItem _winTabItem;
-        private readonly ToolStripMenuItem _commaPeriodItem;
         private readonly ToolStripMenuItem _unshiftedItem;
-        private readonly ToolStripMenuItem _explorerNotifyItem;
-        private readonly ToolStripMenuItem _debugLogItem;
         private readonly ToolStripMenuItem _startupItem;
 
         private readonly Icon _iconEnabled;
@@ -37,77 +38,151 @@ namespace InstantDesktop
             _logger = logger;
             _engine = engine;
 
-            _uiMarshal = new Control();
-            IntPtr unused = _uiMarshal.Handle;
+            // Accessing .Handle forces Win32 handle creation immediately on the UI thread.
+            _uiThreadHandle = new Control();
+            IntPtr unused = _uiThreadHandle.Handle;
 
             _iconEnabled = BuildBadgeIcon(Color.FromArgb(0, 120, 212), true);
             _iconPaused = BuildBadgeIcon(Color.FromArgb(120, 120, 120), false);
 
-            _statusItem = new ToolStripMenuItem("InstantDesktop v2.0 (0 switches)") { Enabled = false };
-            _enabledItem = new ToolStripMenuItem("Enabled", null, OnToggleEnabled) { Checked = _config.Enabled };
-            _winTabItem = new ToolStripMenuItem("Win+Tab as Alt+Tab (hold & cycle)", null, OnToggleWinTab) { Checked = _config.EnableWinTabAsAltTab };
-            _commaPeriodItem = new ToolStripMenuItem("Win+</> cycles desktops", null, OnToggleCommaPeriod) { Checked = _config.EnableWinCommaPeriod };
-            _unshiftedItem = new ToolStripMenuItem("Also allow unshifted Win+, / Win+.", null, OnToggleUnshifted) { Checked = _config.AllowUnshiftedCommaPeriod, Enabled = _config.EnableWinCommaPeriod };
-            _explorerNotifyItem = new ToolStripMenuItem("Explorer-only notify fallback", null, OnToggleExplorerNotify) { Checked = _config.ExplorerOnlyNotify };
-            _debugLogItem = new ToolStripMenuItem("Debug logging (async)", null, OnToggleDebugLog) { Checked = _config.DebugLogging };
-            _startupItem = new ToolStripMenuItem("Start with Windows", null, OnToggleStartup) { Checked = IsStartupEnabled() };
+            _menu = new ContextMenuStrip();
+            _statusItem = new ToolStripMenuItem(FormatStatusText(0)) { Enabled = false };
+            _menu.Items.Add(_statusItem);
+            _menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem openConfigItem = new ToolStripMenuItem("Open config.ini", null, OnOpenConfig);
-            ToolStripMenuItem openLogItem = new ToolStripMenuItem("Open debug log folder", null, OnOpenLogFolder);
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit", null, OnExit);
+            _enabledItem = AddToggleItem("Enabled", _config.Enabled, OnToggleEnabled);
+            AddToggleItem("Win+Tab as Alt+Tab (hold & cycle)", _config.EnableWinTabAsAltTab, delegate(bool isChecked)
+            {
+                _config.EnableWinTabAsAltTab = isChecked;
+                if (!isChecked) _engine.ResetTransientState();
+            });
 
-            ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add(_statusItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_enabledItem);
-            menu.Items.Add(_winTabItem);
-            menu.Items.Add(_commaPeriodItem);
-            menu.Items.Add(_unshiftedItem);
-            menu.Items.Add(_explorerNotifyItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_startupItem);
-            menu.Items.Add(_debugLogItem);
-            menu.Items.Add(openConfigItem);
-            menu.Items.Add(openLogItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(exitItem);
+            AddToggleItem("Win+</> cycles desktops", _config.EnableWinCommaPeriod, delegate(bool isChecked)
+            {
+                _config.EnableWinCommaPeriod = isChecked;
+                _unshiftedItem.Enabled = isChecked;
+            });
+
+            _unshiftedItem = AddToggleItem("Also allow unshifted Win+, / Win+.", _config.AllowUnshiftedCommaPeriod, delegate(bool isChecked)
+            {
+                _config.AllowUnshiftedCommaPeriod = isChecked;
+            });
+            _unshiftedItem.Enabled = _config.EnableWinCommaPeriod;
+
+            AddToggleItem("Explorer-only notify fallback", _config.ExplorerOnlyNotify, delegate(bool isChecked)
+            {
+                _config.ExplorerOnlyNotify = isChecked;
+            });
+
+            _menu.Items.Add(new ToolStripSeparator());
+            _startupItem = AddManualToggleItem("Start with Windows", IsStartupEnabled(), OnToggleStartup);
+            AddToggleItem("Debug logging (async)", _config.DebugLogging, delegate(bool isChecked)
+            {
+                _config.DebugLogging = isChecked;
+                _logger.Enabled = isChecked;
+            });
+            _menu.Items.Add(new ToolStripMenuItem("Open config.ini", null, OnOpenConfig));
+            _menu.Items.Add(new ToolStripMenuItem("Open debug log folder", null, OnOpenLogFolder));
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(new ToolStripMenuItem("Exit", null, OnExit));
 
             _trayIcon = new NotifyIcon
             {
-                Icon = _config.Enabled ? _iconEnabled : _iconPaused,
-                Text = _config.Enabled ? "InstantDesktop v2.0 - Active" : "InstantDesktop v2.0 - Paused",
-                ContextMenuStrip = menu,
+                ContextMenuStrip = _menu,
                 Visible = true
             };
-            _trayIcon.DoubleClick += OnToggleEnabled;
+            _trayIcon.DoubleClick += delegate { ToggleMenuItem(_enabledItem, OnToggleEnabled); };
+            UpdateTrayAppearance();
 
             _engine.SwitchCountChanged += OnSwitchCountChanged;
 
+            // Keep state safe across screen locks, sleep/wake, and sign-out.
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.SessionEnding += OnSessionEnding;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             Application.ApplicationExit += OnApplicationExit;
+        }
+
+        // Creates a checkbox item that flips itself, saves config.ini, and runs your callback.
+        private ToolStripMenuItem AddToggleItem(string label, bool initialValue, Action<bool> onChanged)
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem(label) { Checked = initialValue };
+            item.Click += delegate
+            {
+                ToggleMenuItem(item, onChanged);
+            };
+            _menu.Items.Add(item);
+            return item;
+        }
+
+        private void ToggleMenuItem(ToolStripMenuItem item, Action<bool> onChanged)
+        {
+            bool nextValue = !item.Checked;
+            item.Checked = nextValue;
+            onChanged(nextValue);
+            _config.Save();
+        }
+
+        private ToolStripMenuItem AddManualToggleItem(string label, bool initialValue, EventHandler onClick)
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem(label, null, onClick) { Checked = initialValue };
+            _menu.Items.Add(item);
+            return item;
+        }
+
+        private void OnToggleEnabled(bool isEnabled)
+        {
+            _config.Enabled = isEnabled;
+            UpdateTrayAppearance();
+            if (!isEnabled) _engine.ResetTransientState();
+        }
+
+        private void UpdateTrayAppearance()
+        {
+            _trayIcon.Icon = _config.Enabled ? _iconEnabled : _iconPaused;
+            _trayIcon.Text = string.Format("{0} v{1} - {2}",
+                AppInfo.Name,
+                AppInfo.Version,
+                _config.Enabled ? "Active" : "Paused");
+        }
+
+        private static string FormatStatusText(int switchCount)
+        {
+            return string.Format("{0} v{1} ({2} switches)", AppInfo.Name, AppInfo.Version, switchCount);
         }
 
         private void OnSwitchCountChanged(int count)
         {
-            if (_cleanedUp || !_uiMarshal.IsHandleCreated) return;
+            if (_cleanedUp || !_uiThreadHandle.IsHandleCreated) return;
             try
             {
-                _uiMarshal.BeginInvoke((Action)(() =>
+                _uiThreadHandle.BeginInvoke((Action)delegate
                 {
                     if (!_cleanedUp)
                     {
-                        _statusItem.Text = string.Format("InstantDesktop v2.0 ({0} switches)", count);
+                        _statusItem.Text = FormatStatusText(count);
                     }
-                }));
+                });
             }
             catch { }
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
-            // Release any held synthetic modifier if user locks screen / switches user / RDP disconnects
+            // Release any held synthetic modifier on lock screen, user switch, or RDP disconnect.
             _engine.ResetTransientState();
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                _engine.RestartHook();
+            }
+            else if (e.Mode == PowerModes.Suspend)
+            {
+                _engine.ResetTransientState();
+            }
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
@@ -118,54 +193,6 @@ namespace InstantDesktop
         private void OnApplicationExit(object sender, EventArgs e)
         {
             Cleanup();
-        }
-
-        private void OnToggleEnabled(object sender, EventArgs e)
-        {
-            _config.Enabled = !_config.Enabled;
-            _config.Save();
-            _enabledItem.Checked = _config.Enabled;
-            _trayIcon.Icon = _config.Enabled ? _iconEnabled : _iconPaused;
-            _trayIcon.Text = _config.Enabled ? "InstantDesktop v2.0 - Active" : "InstantDesktop v2.0 - Paused";
-            if (!_config.Enabled) _engine.ResetTransientState();
-        }
-
-        private void OnToggleWinTab(object sender, EventArgs e)
-        {
-            _config.EnableWinTabAsAltTab = !_config.EnableWinTabAsAltTab;
-            _config.Save();
-            _winTabItem.Checked = _config.EnableWinTabAsAltTab;
-            if (!_config.EnableWinTabAsAltTab) _engine.ResetTransientState();
-        }
-
-        private void OnToggleCommaPeriod(object sender, EventArgs e)
-        {
-            _config.EnableWinCommaPeriod = !_config.EnableWinCommaPeriod;
-            _config.Save();
-            _commaPeriodItem.Checked = _config.EnableWinCommaPeriod;
-            _unshiftedItem.Enabled = _config.EnableWinCommaPeriod;
-        }
-
-        private void OnToggleUnshifted(object sender, EventArgs e)
-        {
-            _config.AllowUnshiftedCommaPeriod = !_config.AllowUnshiftedCommaPeriod;
-            _config.Save();
-            _unshiftedItem.Checked = _config.AllowUnshiftedCommaPeriod;
-        }
-
-        private void OnToggleExplorerNotify(object sender, EventArgs e)
-        {
-            _config.ExplorerOnlyNotify = !_config.ExplorerOnlyNotify;
-            _config.Save();
-            _explorerNotifyItem.Checked = _config.ExplorerOnlyNotify;
-        }
-
-        private void OnToggleDebugLog(object sender, EventArgs e)
-        {
-            _config.DebugLogging = !_config.DebugLogging;
-            _config.Save();
-            _logger.Enabled = _config.DebugLogging;
-            _debugLogItem.Checked = _config.DebugLogging;
         }
 
         private void OnOpenConfig(object sender, EventArgs e)
@@ -190,25 +217,26 @@ namespace InstantDesktop
 
         private static bool IsStartupEnabled()
         {
-            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppInfo.RunKeyPath, false))
             {
-                return key != null && key.GetValue(AppName) != null;
+                return key != null && key.GetValue(AppInfo.Name) != null;
             }
         }
 
         private void OnToggleStartup(object sender, EventArgs e)
         {
-            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppInfo.RunKeyPath, true))
             {
                 if (key == null) return;
+
                 if (IsStartupEnabled())
                 {
-                    key.DeleteValue(AppName, false);
+                    key.DeleteValue(AppInfo.Name, false);
                     _startupItem.Checked = false;
                 }
                 else
                 {
-                    key.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
+                    key.SetValue(AppInfo.Name, "\"" + Application.ExecutablePath + "\"");
                     _startupItem.Checked = true;
                 }
             }
@@ -227,49 +255,55 @@ namespace InstantDesktop
 
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.SessionEnding -= OnSessionEnding;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             Application.ApplicationExit -= OnApplicationExit;
             _engine.SwitchCountChanged -= OnSwitchCountChanged;
 
             _engine.Dispose();
 
-            if (_trayIcon != null) _trayIcon.Visible = false;
-            if (_iconEnabled != null) _iconEnabled.Dispose();
-            if (_iconPaused != null) _iconPaused.Dispose();
-            if (_uiMarshal != null) _uiMarshal.Dispose();
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            _menu.Dispose();
+            _iconEnabled.Dispose();
+            _iconPaused.Dispose();
+            _uiThreadHandle.Dispose();
         }
 
-        private static Icon BuildBadgeIcon(Color bg, bool active)
+        // Draws a tiny 16x16 arrow icon (blue when active, gray when paused).
+        private static Icon BuildBadgeIcon(Color backgroundColor, bool isActive)
         {
-            using (Bitmap bmp = new Bitmap(16, 16))
-            using (Graphics g = Graphics.FromImage(bmp))
+            using (Bitmap bitmap = new Bitmap(16, 16))
+            using (Graphics graphics = Graphics.FromImage(bitmap))
             {
-                g.Clear(Color.Transparent);
-                using (SolidBrush brush = new SolidBrush(bg))
+                graphics.Clear(Color.Transparent);
+                using (SolidBrush brush = new SolidBrush(backgroundColor))
                 {
-                    g.FillRectangle(brush, 1, 1, 14, 14);
+                    graphics.FillRectangle(brush, 1, 1, 14, 14);
                 }
                 using (Pen pen = new Pen(Color.White, 1.5f))
                 {
-                    if (active)
+                    if (isActive)
                     {
-                        g.DrawLine(pen, 4, 8, 12, 8);
-                        g.DrawLine(pen, 9, 5, 12, 8);
-                        g.DrawLine(pen, 9, 11, 12, 8);
+                        graphics.DrawLine(pen, 4, 8, 12, 8);
+                        graphics.DrawLine(pen, 9, 5, 12, 8);
+                        graphics.DrawLine(pen, 9, 11, 12, 8);
                     }
                     else
                     {
-                        g.DrawLine(pen, 5, 5, 5, 11);
-                        g.DrawLine(pen, 10, 5, 10, 11);
+                        graphics.DrawLine(pen, 5, 5, 5, 11);
+                        graphics.DrawLine(pen, 10, 5, 10, 11);
                     }
                 }
-                IntPtr hIcon = bmp.GetHicon();
+
+                // Clone owns its own handle so we can immediately free the temporary HICON.
+                IntPtr iconHandle = bitmap.GetHicon();
                 try
                 {
-                    return (Icon)Icon.FromHandle(hIcon).Clone();
+                    return (Icon)Icon.FromHandle(iconHandle).Clone();
                 }
                 finally
                 {
-                    NativeMethods.DestroyIcon(hIcon);
+                    NativeMethods.DestroyIcon(iconHandle);
                 }
             }
         }
