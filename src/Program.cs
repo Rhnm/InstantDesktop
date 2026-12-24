@@ -7,7 +7,7 @@ namespace InstantDesktop
 {
     /// <summary>
     /// Application entry point.
-    /// Parses CLI flags (--debug, --self-check), ensures only one copy runs at a time,
+    /// Parses CLI flags (--debug, --self-check, --quit), ensures only one copy runs at a time,
     /// registers crash-safe animation recovery, and starts the hook + tray icon.
     /// </summary>
     internal static class Program
@@ -25,8 +25,13 @@ namespace InstantDesktop
 
             // Prevent accidentally launching two copies that would fight over keyboard hooks.
             bool isFirstInstance;
+            using (EventWaitHandle quitSignal = new EventWaitHandle(false, EventResetMode.AutoReset, AppInfo.QuitEventName))
             using (Mutex singleInstance = new Mutex(true, AppInfo.MutexName, out isFirstInstance))
             {
+                if (HasFlag(args, "--quit"))
+                {
+                    return isFirstInstance ? 0 : AskRunningCopyToQuit(quitSignal, singleInstance);
+                }
                 if (!isFirstInstance) return 0;
 
                 AppConfig config = AppConfig.Load();
@@ -38,6 +43,7 @@ namespace InstantDesktop
                         AppInfo.Name, AppInfo.Version, Process.GetCurrentProcess().Id, NativeMethods.InputSize));
 
                     RegisterSafetyHandlers(config, logger);
+                    ProcessTuning.Apply(logger);
 
                     using (KeyboardHookEngine engine = new KeyboardHookEngine(config, logger))
                     {
@@ -53,7 +59,7 @@ namespace InstantDesktop
 
                         Application.EnableVisualStyles();
                         Application.SetCompatibleTextRenderingDefault(false);
-                        Application.Run(new TrayAppContext(config, logger, engine));
+                        Application.Run(new TrayAppContext(config, logger, engine, quitSignal));
                     }
                 }
             }
@@ -72,6 +78,20 @@ namespace InstantDesktop
                 }
             }
             return false;
+        }
+
+        // Lets build.ps1 (or you) close the running copy cleanly, so no key is left held down.
+        // Returns 0 once the other copy has really gone.
+        private static int AskRunningCopyToQuit(EventWaitHandle quitSignal, Mutex singleInstance)
+        {
+            quitSignal.Set();
+            try
+            {
+                if (!singleInstance.WaitOne(5000)) return 1;
+                singleInstance.ReleaseMutex();
+            }
+            catch (AbandonedMutexException) { } // It closed without releasing the mutex: also gone.
+            return 0;
         }
 
         // Quick CI/developer check that verifies SendInput's struct size matches Windows' ABI.

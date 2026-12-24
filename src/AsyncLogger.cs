@@ -67,8 +67,8 @@ namespace InstantDesktop
 
             while (true)
             {
-                // Sleep until a message arrives (or wake briefly twice a second to notice shutdown).
-                _hasMessages.WaitOne(500);
+                // Sleep until a message arrives or Dispose() wakes us to shut down.
+                _hasMessages.WaitOne();
 
                 batch.Length = 0;
                 string line;
