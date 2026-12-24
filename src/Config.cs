@@ -26,6 +26,9 @@ namespace InstantDesktop
         // Map Win + Tab (and Win + Shift + Tab) to native Alt + Tab while leaving Alt + Tab intact.
         public bool EnableWinTabAsAltTab { get; set; }
 
+        // Win + Alt + 1..9 goes straight to that desktop; Win + Alt + ` goes back to the last one.
+        public bool EnableDesktopJump { get; set; }
+
         // Fallback for Windows builds where Explorer caches the animation flag.
         // When true, notifies only Shell_TrayWnd (Explorer), never browsers or other apps.
         public bool ExplorerOnlyNotify { get; set; }
@@ -45,6 +48,7 @@ namespace InstantDesktop
             EnableWinCommaPeriod = true;
             AllowUnshiftedCommaPeriod = true;
             EnableWinTabAsAltTab = true;
+            EnableDesktopJump = true;
             ExplorerOnlyNotify = false;
             RestoreDelayMs = 280;
             DebugLogging = false;
@@ -125,6 +129,8 @@ namespace InstantDesktop
                 sb.AppendLine("# Set false to keep Win+. for Emoji Picker and use only Win+Shift+, / Win+Shift+.");
                 sb.AppendLine("AllowUnshiftedCommaPeriod=" + FormatBool(AllowUnshiftedCommaPeriod));
                 sb.AppendLine("EnableWinTabAsAltTab=" + FormatBool(EnableWinTabAsAltTab));
+                sb.AppendLine("# Win+Alt+1..9 jumps to that desktop, Win+Alt+` goes back to the last one");
+                sb.AppendLine("EnableDesktopJump=" + FormatBool(EnableDesktopJump));
                 sb.AppendLine("# Fallback for builds where Explorer caches ClientAreaAnimation (never broadcasts to apps)");
                 sb.AppendLine("ExplorerOnlyNotify=" + FormatBool(ExplorerOnlyNotify));
                 sb.AppendLine("RestoreDelayMs=" + RestoreDelayMs);
@@ -156,6 +162,9 @@ namespace InstantDesktop
                     break;
                 case "enablewintabasalttab":
                     cfg.EnableWinTabAsAltTab = ParseBoolOrKeep(value, cfg.EnableWinTabAsAltTab);
+                    break;
+                case "enabledesktopjump":
+                    cfg.EnableDesktopJump = ParseBoolOrKeep(value, cfg.EnableDesktopJump);
                     break;
                 case "exploreronlynotify":
                     cfg.ExplorerOnlyNotify = ParseBoolOrKeep(value, cfg.ExplorerOnlyNotify);

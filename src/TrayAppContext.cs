@@ -79,6 +79,11 @@ namespace InstantDesktop
             });
             _unshiftedItem.Enabled = _config.EnableWinCommaPeriod;
 
+            AddToggleItem("Win+Alt+1..9 jumps to a desktop (Win+Alt+` = last)", _config.EnableDesktopJump, delegate(bool isChecked)
+            {
+                _config.EnableDesktopJump = isChecked;
+            });
+
             AddToggleItem("Explorer-only notify fallback", _config.ExplorerOnlyNotify, delegate(bool isChecked)
             {
                 _config.ExplorerOnlyNotify = isChecked;

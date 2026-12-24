@@ -11,11 +11,14 @@ namespace InstantDesktop
         public bool LeftWin;
         public bool RightWin;
         public bool Ctrl;
-        public bool Alt;
+        public bool LeftAlt;
+        public bool RightAlt;
         public bool LeftShift;
         public bool RightShift;
 
         public bool Win { get { return LeftWin || RightWin; } }
+        public bool Alt { get { return LeftAlt || RightAlt; } }
+        public bool Shift { get { return LeftShift || RightShift; } }
     }
 
     /// <summary>
@@ -28,6 +31,8 @@ namespace InstantDesktop
         Swallow,        // Ours, but there is nothing more to do (e.g. the matching key release)
         SwitchLeft,     // Go to the previous virtual desktop
         SwitchRight,    // Go to the next virtual desktop
+        JumpToDesktop,  // Win+Alt+number: go straight to that desktop
+        JumpToLast,     // Win+Alt+`: go back to the desktop used before this one
         OpenSwitcher,   // Win+Tab pressed: open the Alt+Tab overlay
         StepSwitcher,   // Tab pressed again while the overlay is open
         CommitSwitcher  // Win released: pick the highlighted window
@@ -72,6 +77,12 @@ namespace InstantDesktop
             _config = config;
         }
 
+        /// <summary>
+        /// False on Windows versions where the order of the desktops cannot be read.
+        /// Win+Alt+number then keeps its normal Windows meaning.
+        /// </summary>
+        public bool CanJump { get; set; }
+
         public bool SwitcherOpen
         {
             get { return _switcherOpen; }
@@ -111,6 +122,13 @@ namespace InstantDesktop
 
             ShortcutAction action = _config.Enabled ? DecideKeyPress(vk, held) : ShortcutAction.PassThrough;
 
+            // Holding the key down must not keep bouncing between two desktops.
+            bool isRepeat = _pressWasHidden[vk];
+            if (isRepeat && (action == ShortcutAction.JumpToDesktop || action == ShortcutAction.JumpToLast))
+            {
+                action = ShortcutAction.Swallow;
+            }
+
             // If Windows already saw this key go down (say comma was held before Win), it must
             // also see the release, or it would believe the key is stuck.
             _pressWasHidden[vk] = (action != ShortcutAction.PassThrough) && !alreadyDown;
@@ -140,8 +158,8 @@ namespace InstantDesktop
                 return (vk == NativeMethods.VK_TAB) ? ShortcutAction.StepSwitcher : ShortcutAction.PassThrough;
             }
 
-            // Every shortcut below needs Win, and none of them use Alt.
-            if (!held.Win || held.Alt) return ShortcutAction.PassThrough;
+            if (!held.Win) return ShortcutAction.PassThrough;
+            if (held.Alt) return DecideWinAltKey(vk, held);
 
             switch (vk)
             {
@@ -160,8 +178,7 @@ namespace InstantDesktop
                 case NativeMethods.VK_OEM_COMMA:
                 case NativeMethods.VK_OEM_PERIOD:
                     if (!_config.EnableWinCommaPeriod || held.Ctrl) return ShortcutAction.PassThrough;
-                    bool shift = held.LeftShift || held.RightShift;
-                    if (!shift && !_config.AllowUnshiftedCommaPeriod) return ShortcutAction.PassThrough;
+                    if (!held.Shift && !_config.AllowUnshiftedCommaPeriod) return ShortcutAction.PassThrough;
                     return (vk == NativeMethods.VK_OEM_COMMA) ? ShortcutAction.SwitchLeft : ShortcutAction.SwitchRight;
 
                 default:
@@ -169,33 +186,70 @@ namespace InstantDesktop
             }
         }
 
+        private ShortcutAction DecideWinAltKey(int vk, ModifierState held)
+        {
+            if (!CanJump || !_config.EnableDesktopJump || held.Ctrl || held.Shift) return ShortcutAction.PassThrough;
+
+            if (vk >= NativeMethods.VK_1 && vk <= NativeMethods.VK_9) return ShortcutAction.JumpToDesktop;
+            if (vk == NativeMethods.VK_OEM_3) return ShortcutAction.JumpToLast;
+            return ShortcutAction.PassThrough;
+        }
+
         // ====================================================================
         // Synthetic key sequences
         // ====================================================================
 
         /// <summary>
-        /// Builds Ctrl + Win + Left/Right, the shortcut Windows itself uses to switch desktops.
-        /// Modifiers the user already holds are reused, and Shift is lifted for a moment so
-        /// Win + Shift + , does not turn into Ctrl + Win + Shift + Left.
+        /// Builds Ctrl + Win + Left/Right, the shortcut Windows itself uses to switch desktops,
+        /// with the arrow pressed "count" times. Modifiers the user already holds are reused.
+        /// Shift and Alt are lifted for a moment so Windows sees exactly Ctrl + Win + Arrow.
         /// </summary>
-        public static KeyStep[] BuildSwitchSequence(int arrowVk, ModifierState held)
+        public static KeyStep[] BuildSwitchSequence(int arrowVk, ModifierState held, int count)
         {
-            List<KeyStep> steps = new List<KeyStep>(10);
+            List<KeyStep> steps = new List<KeyStep>(16);
 
+            if (held.Alt) AddUnusedKeyTap(steps);
+            if (held.LeftAlt) steps.Add(KeyStep.Up(NativeMethods.VK_LMENU));
+            if (held.RightAlt) steps.Add(KeyStep.Up(NativeMethods.VK_RMENU));
             if (held.LeftShift) steps.Add(KeyStep.Up(NativeMethods.VK_LSHIFT));
             if (held.RightShift) steps.Add(KeyStep.Up(NativeMethods.VK_RSHIFT));
             if (!held.Ctrl) steps.Add(KeyStep.Down(NativeMethods.VK_LCONTROL));
             if (!held.Win) steps.Add(KeyStep.Down(NativeMethods.VK_LWIN));
 
-            steps.Add(KeyStep.Down(arrowVk));
-            steps.Add(KeyStep.Up(arrowVk));
+            for (int i = 0; i < count; i++)
+            {
+                steps.Add(KeyStep.Down(arrowVk));
+                steps.Add(KeyStep.Up(arrowVk));
+            }
 
             if (!held.Win) steps.Add(KeyStep.Up(NativeMethods.VK_LWIN));
             if (!held.Ctrl) steps.Add(KeyStep.Up(NativeMethods.VK_LCONTROL));
             if (held.RightShift) steps.Add(KeyStep.Down(NativeMethods.VK_RSHIFT));
             if (held.LeftShift) steps.Add(KeyStep.Down(NativeMethods.VK_LSHIFT));
+            if (held.RightAlt) steps.Add(KeyStep.Down(NativeMethods.VK_RMENU));
+            if (held.LeftAlt) steps.Add(KeyStep.Down(NativeMethods.VK_LMENU));
+            if (held.Alt) AddUnusedKeyTap(steps);
 
             return steps.ToArray();
+        }
+
+        /// <summary>
+        /// Sent when a Win+Alt shortcut was hidden from Windows. Without another key in between,
+        /// letting go of Win and Alt would open the Start menu and the app's menu bar.
+        /// It also makes us the app that sent the latest input, which Windows requires before
+        /// it lets us bring another window to the front.
+        /// </summary>
+        public static KeyStep[] BuildUnusedKeyTap()
+        {
+            List<KeyStep> steps = new List<KeyStep>(2);
+            AddUnusedKeyTap(steps);
+            return steps.ToArray();
+        }
+
+        private static void AddUnusedKeyTap(List<KeyStep> steps)
+        {
+            steps.Add(KeyStep.Down(NativeMethods.VK_UNUSED));
+            steps.Add(KeyStep.Up(NativeMethods.VK_UNUSED));
         }
 
         /// <summary>

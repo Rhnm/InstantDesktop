@@ -14,6 +14,8 @@ $out = Join-Path $distDir 'InstantDesktop.Tests.exe'
 # Only the files that never touch the real keyboard hook or tray icon.
 $sources = @(
     'src\ShortcutLogic.cs'
+    'src\DesktopNavigator.cs'
+    'src\AsyncLogger.cs'
     'src\Config.cs'
     'src\NativeMethods.cs'
     'tests\ShortcutLogicTests.cs'

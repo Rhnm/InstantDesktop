@@ -16,6 +16,9 @@ namespace InstantDesktop
         private const int RWin = NativeMethods.VK_RWIN;
         private const int LCtrl = NativeMethods.VK_LCONTROL;
         private const int LAlt = NativeMethods.VK_LMENU;
+        private const int RAlt = NativeMethods.VK_RMENU;
+        private const int Four = NativeMethods.VK_1 + 3;
+        private const int Backtick = NativeMethods.VK_OEM_3;
         private const int LShift = NativeMethods.VK_LSHIFT;
         private const int RShift = NativeMethods.VK_RSHIFT;
         private const int Tab = NativeMethods.VK_TAB;
@@ -41,6 +44,7 @@ namespace InstantDesktop
             public FakeKeyboard()
             {
                 Logic = new ShortcutLogic(Config);
+                Logic.CanJump = true;
             }
 
             public ShortcutAction Down(int vk) { return Event(vk, true); }
@@ -65,7 +69,8 @@ namespace InstantDesktop
                 held.LeftWin = KeysDown.Contains(LWin);
                 held.RightWin = KeysDown.Contains(RWin);
                 held.Ctrl = KeysDown.Contains(LCtrl);
-                held.Alt = KeysDown.Contains(LAlt);
+                held.LeftAlt = KeysDown.Contains(LAlt);
+                held.RightAlt = KeysDown.Contains(RAlt);
                 held.LeftShift = KeysDown.Contains(LShift);
                 held.RightShift = KeysDown.Contains(RShift);
                 return held;
@@ -78,8 +83,14 @@ namespace InstantDesktop
                 switch (action)
                 {
                     case ShortcutAction.PassThrough: Apply(vk, isDown); break;
-                    case ShortcutAction.SwitchLeft: Send(ShortcutLogic.BuildSwitchSequence(Left, held)); break;
-                    case ShortcutAction.SwitchRight: Send(ShortcutLogic.BuildSwitchSequence(Right, held)); break;
+                    case ShortcutAction.SwitchLeft: Send(ShortcutLogic.BuildSwitchSequence(Left, held, 1)); break;
+                    case ShortcutAction.SwitchRight: Send(ShortcutLogic.BuildSwitchSequence(Right, held, 1)); break;
+                    case ShortcutAction.JumpToDesktop:
+                    case ShortcutAction.JumpToLast:
+                        // Pretend the target desktop is empty: the arrow-key fallback is the harder case.
+                        Send(ShortcutLogic.BuildUnusedKeyTap());
+                        Send(ShortcutLogic.BuildSwitchSequence(Right, Held(), 2));
+                        break;
                     case ShortcutAction.OpenSwitcher: Send(ShortcutLogic.BuildOpenSwitcherSequence(held)); break;
                     case ShortcutAction.StepSwitcher: Send(ShortcutLogic.BuildStepSwitcherSequence(held)); break;
                     case ShortcutAction.CommitSwitcher: Send(ShortcutLogic.BuildCommitSwitcherSequence()); break;
@@ -134,6 +145,9 @@ namespace InstantDesktop
             LostReleaseDoesNotEatALaterKey();
             KeyHeldBeforeWinIsStillReleased();
             HotkeyFallbackAddsMissingModifiers();
+            WinAltNumberJumps();
+            WinAltNumberCanBeLeftToWindows();
+            LastDesktopIgnoresDesktopsPassedThrough();
             RandomKeyMashingNeverLeavesAKeyStuck();
 
             Console.WriteLine("{0} checks, {1} failed", _checks, _failures);
@@ -343,18 +357,71 @@ namespace InstantDesktop
         private static void HotkeyFallbackAddsMissingModifiers()
         {
             // The fallback hotkey can arrive after the user has already let go of everything.
-            KeyStep[] steps = ShortcutLogic.BuildSwitchSequence(Right, new ModifierState());
+            KeyStep[] steps = ShortcutLogic.BuildSwitchSequence(Right, new ModifierState(), 1);
             Check("full Ctrl+Win+Right is sent", steps.Length == 6
                 && steps[0].Vk == LCtrl && !steps[0].IsUp && steps[1].Vk == LWin && !steps[1].IsUp
                 && steps[2].Vk == Right && !steps[2].IsUp && steps[3].Vk == Right && steps[3].IsUp
                 && steps[4].Vk == LWin && steps[4].IsUp && steps[5].Vk == LCtrl && steps[5].IsUp);
         }
 
+        private static void WinAltNumberJumps()
+        {
+            FakeKeyboard kb = new FakeKeyboard();
+            kb.Down(LWin);
+            kb.Down(LAlt);
+            Check("Win+Alt+4 jumps", kb.Down(Four) == ShortcutAction.JumpToDesktop);
+            Check("holding 4 does not jump again", kb.Down(Four) == ShortcutAction.Swallow);
+            Check("the release of 4 is hidden", kb.Up(Four) == ShortcutAction.Swallow);
+            Check("Alt is held again after the arrow-key fallback", kb.KeysDown.Contains(LAlt));
+            Check("Win+Alt+` goes back", kb.Tap(Backtick) == ShortcutAction.JumpToLast);
+            Check("and works again on the next press", kb.Tap(Backtick) == ShortcutAction.JumpToLast);
+            kb.Up(LAlt);
+            kb.Up(LWin);
+            Check("Alt does not leak into the switch", kb.Chords.Count == 6 && kb.Chords.TrueForAll(delegate(string c) { return c == "Ctrl+Win+Right"; }));
+            CheckNothingStuck("Win+Alt+number", kb);
+        }
+
+        private static void WinAltNumberCanBeLeftToWindows()
+        {
+            FakeKeyboard kb = new FakeKeyboard();
+            kb.Down(LWin);
+            Check("Win+4 is not ours", kb.Tap(Four) == ShortcutAction.PassThrough);
+            kb.Down(LAlt);
+            kb.Down(LShift);
+            Check("Win+Alt+Shift+4 is not ours", kb.Tap(Four) == ShortcutAction.PassThrough);
+            kb.Up(LShift);
+            kb.Config.EnableDesktopJump = false;
+            Check("jumping can be turned off", kb.Tap(Four) == ShortcutAction.PassThrough);
+            kb.Config.EnableDesktopJump = true;
+            kb.Logic.CanJump = false;
+            Check("unsupported Windows versions keep Win+Alt+4", kb.Tap(Four) == ShortcutAction.PassThrough);
+            kb.Up(LWin);
+            Check("Alt+4 is not ours", kb.Tap(Four) == ShortcutAction.PassThrough);
+        }
+
+        private static void LastDesktopIgnoresDesktopsPassedThrough()
+        {
+            Guid a = Guid.NewGuid(), b = Guid.NewGuid(), c = Guid.NewGuid();
+            int now = int.MaxValue - 1000; // Also proves that the tick counter may wrap around.
+            DesktopHistory history = new DesktopHistory(a, now);
+
+            history.Arrived(b, unchecked(now += 5000));
+            history.Arrived(c, unchecked(now += 50));
+            Check("b was only passed through", history.Previous == a && history.Current == c);
+
+            history.Arrived(a, unchecked(now += 5000));
+            Check("going back remembers c", history.Previous == c);
+            history.Arrived(c, unchecked(now += 50));
+            Check("flipping back and forth quickly still works", history.Previous == a && history.Current == c);
+            history.Arrived(c, unchecked(now += 5000));
+            Check("other registry changes are ignored", history.Previous == a);
+        }
+
         // Presses and releases random keys, then lets go of everything. Whatever the order was,
         // no key may be left down and the switcher may not be left open.
         private static void RandomKeyMashingNeverLeavesAKeyStuck()
         {
-            int[] keys = { LWin, RWin, LCtrl, LAlt, LShift, RShift, Tab, Left, Right, Comma, Period, VK_C };
+            int[] keys = { LWin, RWin, LCtrl, LAlt, RAlt, LShift, RShift, Tab, Left, Right, Comma, Period, VK_C, Four, Backtick };
             for (int seed = 0; seed < 20000; seed++)
             {
                 Random random = new Random(seed);
