@@ -73,6 +73,10 @@ namespace InstantDesktop
         public event Action<int> SwitchCountChanged;
         public int LastHookError { get; private set; }
 
+        // True when Win+Shift+, and Win+Shift+. are handled by kernel RegisterHotKey
+        // (immune to LowLevelHooksTimeout even when RAM is nearly full).
+        public bool KernelHotkeysActive { get; set; }
+
         public KeyboardHookEngine(AppConfig config, AsyncLogger logger)
         {
             _config = config;
@@ -120,7 +124,19 @@ namespace InstantDesktop
         }
 
         /// <summary>
-        /// Re-installs the keyboard hook (called after wake from sleep).
+        /// Triggers an instant desktop switch from a kernel-registered WM_HOTKEY message.
+        /// Used for Win+Shift+, and Win+Shift+. so they keep working even if Windows drops
+        /// the low-level keyboard hook under heavy RAM/disk pressure.
+        /// </summary>
+        public void TriggerSwitchFromHotkey(int arrowVk)
+        {
+            if (!_config.Enabled || !_config.EnableWinCommaPeriod || _winTabActive) return;
+            if (_logger.Enabled) _logger.Info("WM_HOTKEY switch vk=" + arrowVk);
+            EnqueueSwitch(arrowVk);
+        }
+
+        /// <summary>
+        /// Re-installs the keyboard hook (called after wake from sleep or via tray menu).
         /// </summary>
         public bool RestartHook()
         {
@@ -306,7 +322,7 @@ namespace InstantDesktop
             keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_TAB, false, true));
 
             uint sent = NativeMethods.SendKeys(keys.ToArray());
-            _logger.Info("Win+Tab -> Alt+Tab sent=" + sent + "/" + keys.Count);
+            if (_logger.Enabled) _logger.Info("Win+Tab -> Alt+Tab sent=" + sent + "/" + keys.Count);
         }
 
         private static void StepWinTabSwitcher()
@@ -327,7 +343,7 @@ namespace InstantDesktop
             {
                 NativeMethods.CreateKeyInput(NativeMethods.VK_LMENU, false, true)
             });
-            _logger.Info(logReason);
+            if (_logger.Enabled) _logger.Info(logReason);
         }
 
         // ====================================================================
@@ -365,13 +381,20 @@ namespace InstantDesktop
                 // Custom shortcut: Win + < / > (and optionally unshifted Win + , / .)
                 if (_config.EnableWinCommaPeriod && (isComma || isPeriod) && mods.Win && !mods.Ctrl && !mods.Alt)
                 {
+                    // If kernel RegisterHotKey owns Win+Shift+, / Win+Shift+., let WM_HOTKEY handle
+                    // shifted presses so we never fire twice.
+                    if (mods.Shift && KernelHotkeysActive)
+                    {
+                        return false;
+                    }
+
                     if (_config.AllowUnshiftedCommaPeriod || mods.Shift)
                     {
                         if (isComma) _suppressCommaUp = true;
                         else _suppressPeriodUp = true;
 
                         int directionArrow = isComma ? NativeMethods.VK_LEFT : NativeMethods.VK_RIGHT;
-                        _logger.Info("Intercepted Win+" + (isComma ? "Comma" : "Period") + " shift=" + mods.Shift);
+                        if (_logger.Enabled) _logger.Info("Intercepted Win+" + (isComma ? "Comma" : "Period") + " shift=" + mods.Shift);
                         EnqueueSwitch(directionArrow);
                         return true;
                     }

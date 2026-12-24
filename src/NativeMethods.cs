@@ -10,7 +10,7 @@ namespace InstantDesktop
     internal static class AppInfo
     {
         public const string Name = "InstantDesktop";
-        public const string Version = "2.1.0";
+        public const string Version = "2.2.0";
         public const string MutexName = "Local\\InstantDesktop_SingleInstance";
         public const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     }
@@ -29,6 +29,16 @@ namespace InstantDesktop
         public const int WM_SYSKEYDOWN = 0x0104;     // Key pressed while Alt is held
         public const int WM_SYSKEYUP = 0x0105;       // Key released while Alt is held
         public const int WM_SETTINGCHANGE = 0x001A;  // Tells a window a system setting changed
+        public const int WM_POWERBROADCAST = 0x0218; // Fired on Sleep / Modern Standby wake
+        public const int WM_HOTKEY = 0x0312;         // Fired when a kernel-registered hotkey is pressed
+
+        // --- Power broadcast events (Modern Standby & classic sleep) ---
+        public const int PBT_APMRESUMESUSPEND = 0x0007;
+        public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+
+        // --- RegisterHotKey modifier flags ---
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_WIN = 0x0008;
 
         // --- Hook and system-parameter flags ---
         public const uint LLKHF_INJECTED = 0x10;             // Set on keys sent by software (SendInput)
@@ -156,6 +166,14 @@ namespace InstantDesktop
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         // --- Small, readable helpers built on top of the Win32 calls above ---
 
