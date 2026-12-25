@@ -1,112 +1,293 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace InstantDesktop
 {
     /// <summary>
-    /// Core keyboard engine that provides two features using only documented Win32 APIs:
-    ///   1. Instant Virtual Desktop switching (Ctrl+Win+Arrows and Win+&lt;/&gt;) by
-    ///      silently pausing Windows' ClientAreaAnimation flag only during the switch,
-    ///      so browsers and Electron apps never receive prefers-reduced-motion: reduce.
+    /// Connects the shortcut rules in ShortcutLogic to Windows, using only documented Win32 APIs:
+    ///   1. Instant Virtual Desktop switching (Ctrl+Win+Arrows and Win+&lt;/&gt;) by silently
+    ///      pausing Windows' ClientAreaAnimation flag only during the switch, so browsers and
+    ///      Electron apps never receive prefers-reduced-motion: reduce.
     ///   2. macOS-style Win+Tab (and Win+Shift+Tab) mapped to the native Alt+Tab overlay
     ///      while keeping physical Alt+Tab untouched.
+    ///
+    /// Everything keyboard-related happens on ONE dedicated high-priority thread (the "input
+    /// thread"). Other threads only post it messages. That gives us three things:
+    ///   - A slow tray menu or disk write can never delay a keystroke.
+    ///   - No locks and no race conditions, because only one thread touches the state.
+    ///   - Keys keep their order. The hook only DECIDES what to do and returns at once; the
+    ///     synthetic keys are sent right after. Any key that arrives in between is held back and
+    ///     replayed, so a fast typist cannot release Win halfway through the keys we are sending.
+    ///
+    /// Never call SendInput inside the hook itself: Windows is still waiting for our answer then,
+    /// and another program's hook can stall the nested keys until Windows gives up on us (300 ms).
+    ///
+    /// The watchdog: if a keyboard hook ever answers too slowly, Windows removes it without
+    /// telling the app. We therefore also listen to Raw Input, which reports that "a key event
+    /// happened" independently of the hook. If Raw Input reports an event that the hook never
+    /// saw, the hook is gone and we re-install it on the spot, normally on the Win key press
+    /// itself, before the rest of the shortcut has even been typed.
     /// </summary>
     internal sealed class KeyboardHookEngine : IDisposable
     {
-        // A pending desktop switch queued from the hook callback to the worker thread.
-        private struct SwitchRequest
-        {
-            public int ArrowVk;
-            public long EnqueuedTicks;
-        }
+        // Private messages other threads post to the input thread.
+        private const int MsgRepair = NativeMethods.WM_APP + 1;
+        private const int MsgApplySettings = NativeMethods.WM_APP + 2;
+        private const int MsgReset = NativeMethods.WM_APP + 3;
+        private const int MsgQuit = NativeMethods.WM_APP + 4;
+        private const int MsgRunShortcut = NativeMethods.WM_APP + 5;
 
-        // Snapshot of currently held modifier keys for one hook event.
-        private struct ModifierState
+        private const int HotkeyIdPrevDesktop = 1; // Win + Shift + , (Win + <)
+        private const int HotkeyIdNextDesktop = 2; // Win + Shift + . (Win + >)
+
+        private static readonly UIntPtr RestoreTimerId = new UIntPtr(1);
+
+        // How long Windows waits for a keyboard hook: 300 ms unless the PC's owner changed it.
+        private const int DefaultHookTimeoutMs = 300;
+        private const int MaxHookTimeoutMs = 1000;
+
+        // While an administrator window is in front, Windows never calls our hook. Re-installing
+        // cannot help then, so do not retry on every single keystroke.
+        private const int MinRepairIntervalMs = 1000;
+
+        // A key event that arrived while a shortcut was still being carried out.
+        private struct HeldBackKey
         {
-            public bool Win;
-            public bool Ctrl;
-            public bool Alt;
-            public bool Shift;
+            public int Vk;
+            public int ScanCode;
+            public bool IsExtended;
+            public bool IsDown;
         }
 
         private readonly AppConfig _config;
         private readonly AsyncLogger _logger;
+        private readonly ShortcutLogic _logic;
 
         // Keep a field reference to the delegate so the garbage collector never frees it
         // while Windows still holds a pointer to our callback.
         private readonly NativeMethods.LowLevelKeyboardProc _hookProc;
 
-        private readonly ConcurrentQueue<SwitchRequest> _switchQueue = new ConcurrentQueue<SwitchRequest>();
-        private readonly AutoResetEvent _workerSignal = new AutoResetEvent(false);
-        private readonly Thread _workerThread;
-        private readonly object _animationLock = new object();
+        // If our hook is only called this long after the key was pressed, Windows has already
+        // given up on us and handled the key itself. Acting now would do the action twice.
+        private readonly int _tooLateMs = ReadHookTimeoutMs();
 
+        private readonly Thread _inputThread;
+        private readonly ManualResetEvent _startupFinished = new ManualResetEvent(false);
+        private volatile IntPtr _windowHandle = IntPtr.Zero;
         private volatile bool _disposed = false;
-        private volatile bool _animationsSuppressed = false;
-        private long _restoreAtTicks = 0;
 
-        private IntPtr _hookId = IntPtr.Zero;
+        // --- The fields below are only ever changed by the input thread ---
+        private volatile IntPtr _hookId = IntPtr.Zero;
+        private bool _busy = false; // From the moment a shortcut is recognised until its keys are sent
+        private ShortcutAction _pendingAction;
+        private ModifierState _pendingModifiers;
+        private readonly Queue<HeldBackKey> _heldBackKeys = new Queue<HeldBackKey>();
+        private bool _animationsPaused = false;
+        private int _lastHookEventTime = 0;
+        private int _lastWatchdogRepairTime = 0;
 
-        // We only track physical Win keys manually because Win+Tab sends a synthetic
-        // Win-up event while the user is still physically holding Win.
-        // Ctrl, Alt, and Shift are always read live via GetAsyncKeyState so a missed
-        // keyup (UAC prompt, Ctrl+Alt+Del, elevated app) can never jam shortcuts.
-        private bool _lWinDown = false;
-        private bool _rWinDown = false;
+        // Simple counters shown in the tray menu.
+        private volatile int _switchCount = 0;
+        private volatile int _repairCount = 0;
 
-        // Tracks whether we are currently inside a Win+Tab -> Alt+Tab hold session.
-        private bool _winTabActive = false;
-
-        // Remember keys whose keydown we swallowed so we also swallow their matching keyup.
-        private bool _suppressTabUp = false;
-        private bool _suppressLeftUp = false;
-        private bool _suppressRightUp = false;
-        private bool _suppressCommaUp = false;
-        private bool _suppressPeriodUp = false;
-
-        private int _switchCount = 0;
-
-        public event Action<int> SwitchCountChanged;
         public int LastHookError { get; private set; }
+        public int SwitchCount { get { return _switchCount; } }
+        public int RepairCount { get { return _repairCount; } }
+        public bool IsHookInstalled { get { return _hookId != IntPtr.Zero; } }
 
         public KeyboardHookEngine(AppConfig config, AsyncLogger logger)
         {
             _config = config;
             _logger = logger;
+            _logic = new ShortcutLogic(config);
             _hookProc = HookCallback;
 
-            // Run desktop switches on a dedicated AboveNormal thread so the Windows
-            // keyboard hook returns in microseconds and rapid taps feel instantaneous.
-            _workerThread = new Thread(WorkerLoop);
-            _workerThread.IsBackground = true;
-            _workerThread.Priority = ThreadPriority.AboveNormal;
-            _workerThread.Name = AppInfo.Name + "-Dispatcher";
-            _workerThread.Start();
+            _inputThread = new Thread(InputThreadMain);
+            _inputThread.IsBackground = true;
+            _inputThread.Priority = ThreadPriority.Highest;
+            _inputThread.Name = AppInfo.Name + "-Input";
         }
 
+        // ====================================================================
+        // Called from other threads (tray menu, session events, exit)
+        // ====================================================================
+
         /// <summary>
-        /// Installs the global low-level keyboard hook. Returns false if Windows refuses it.
+        /// Starts the input thread. Returns false if Windows refuses the keyboard hook.
         /// </summary>
         public bool Start()
         {
-            if (_hookId != IntPtr.Zero) return true;
-
             // Ensure app animations start in a clean "enabled" state.
             SetClientAreaAnimation(true, _config.ExplorerOnlyNotify);
 
-            using (Process currentProcess = Process.GetCurrentProcess())
-            using (ProcessModule currentModule = currentProcess.MainModule)
+            _inputThread.Start();
+            _startupFinished.WaitOne();
+            return IsHookInstalled;
+        }
+
+        /// <summary>
+        /// Re-installs the hook and hotkeys (tray menu, unlock).
+        /// </summary>
+        public void RequestRepair()
+        {
+            PostToInputThread(MsgRepair);
+        }
+
+        /// <summary>
+        /// Call after changing Enabled or a shortcut setting.
+        /// </summary>
+        public void RequestApplySettings()
+        {
+            PostToInputThread(MsgApplySettings);
+        }
+
+        /// <summary>
+        /// Releases anything we are holding down (used when the screen locks).
+        /// </summary>
+        public void RequestReset()
+        {
+            PostToInputThread(MsgReset);
+        }
+
+        private void PostToInputThread(int message)
+        {
+            IntPtr window = _windowHandle;
+            if (window != IntPtr.Zero) NativeMethods.PostMessage(window, message, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            PostToInputThread(MsgQuit);
+            if (_inputThread.IsAlive) _inputThread.Join(1000);
+
+            SetClientAreaAnimation(true, _config.ExplorerOnlyNotify);
+        }
+
+        // ====================================================================
+        // Input thread: start-up, message loop, shutdown
+        // ====================================================================
+
+        // An invisible window that receives messages for the input thread.
+        private sealed class InputWindow : NativeWindow
+        {
+            private readonly KeyboardHookEngine _engine;
+
+            public InputWindow(KeyboardHookEngine engine)
             {
-                _hookId = NativeMethods.SetWindowsHookEx(
-                    NativeMethods.WH_KEYBOARD_LL,
-                    _hookProc,
-                    NativeMethods.GetModuleHandle(currentModule.ModuleName),
-                    0);
+                _engine = engine;
+                CreateParams cp = new CreateParams();
+                cp.Caption = AppInfo.Name + "_InputWnd";
+                CreateHandle(cp);
             }
+
+            protected override void WndProc(ref Message m)
+            {
+                _engine.HandleMessage(m.Msg, m.WParam.ToInt64());
+                base.WndProc(ref m);
+            }
+        }
+
+        private void InputThreadMain()
+        {
+            InputWindow window = null;
+            try
+            {
+                window = new InputWindow(this);
+                bool watchdogOk = NativeMethods.ListenForKeyboardActivity(window.Handle);
+
+                // Right after sign-in Windows can briefly refuse the hook, so try a few times.
+                for (int attempt = 0; attempt < 10 && !InstallHook(); attempt++)
+                {
+                    Thread.Sleep(500);
+                }
+
+                _windowHandle = window.Handle;
+                RegisterFallbackHotkeys();
+                _logger.Info("Input thread ready: hook=" + IsHookInstalled + " watchdog=" + watchdogOk);
+            }
+            finally
+            {
+                _startupFinished.Set();
+            }
+
+            // GetMessage sleeps until something happens (0% CPU). Windows also calls our
+            // keyboard hook from inside this wait.
+            NativeMethods.MSG msg;
+            while (NativeMethods.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                NativeMethods.DispatchMessage(ref msg);
+            }
+
+            ResetTransientState();
+            UninstallHook();
+            UnregisterFallbackHotkeys();
+            _windowHandle = IntPtr.Zero;
+            window.DestroyHandle();
+        }
+
+        private void HandleMessage(int message, long wParam)
+        {
+            switch (message)
+            {
+                case NativeMethods.WM_INPUT:
+                    CheckHookIsAlive(NativeMethods.GetMessageTime());
+                    break;
+
+                case NativeMethods.WM_HOTKEY:
+                    OnFallbackHotkey((int)wParam);
+                    break;
+
+                case NativeMethods.WM_TIMER:
+                    RestoreAnimationsNow();
+                    break;
+
+                case NativeMethods.WM_POWERBROADCAST:
+                    if (wParam == NativeMethods.PBT_APMRESUMEAUTOMATIC || wParam == NativeMethods.PBT_APMRESUMESUSPEND)
+                    {
+                        RepairHook("wake from sleep");
+                    }
+                    break;
+
+                case MsgRunShortcut:
+                    RunPendingShortcut();
+                    break;
+
+                case MsgRepair:
+                    RepairHook("requested");
+                    RegisterFallbackHotkeys();
+                    break;
+
+                case MsgApplySettings:
+                    ResetTransientState();
+                    RegisterFallbackHotkeys();
+                    break;
+
+                case MsgReset:
+                    ResetTransientState();
+                    break;
+
+                case MsgQuit:
+                    NativeMethods.PostQuitMessage(0);
+                    break;
+            }
+        }
+
+        // ====================================================================
+        // Hook installation and the watchdog that keeps it alive
+        // ====================================================================
+
+        private bool InstallHook()
+        {
+            _hookId = NativeMethods.SetWindowsHookEx(
+                NativeMethods.WH_KEYBOARD_LL, _hookProc, NativeMethods.GetModuleHandle(null), 0);
 
             if (_hookId == IntPtr.Zero)
             {
@@ -115,407 +296,285 @@ namespace InstantDesktop
                 return false;
             }
 
-            _logger.Info("SetWindowsHookEx OK hookId=" + _hookId + " INPUT_SIZE=" + NativeMethods.InputSize);
+            // Start the watchdog fresh: only events after this moment count as missed.
+            _lastHookEventTime = Environment.TickCount;
             return true;
         }
 
-        /// <summary>
-        /// Re-installs the keyboard hook (called after wake from sleep).
-        /// </summary>
-        public bool RestartHook()
+        // Only reads the setting. The app never changes it.
+        private static int ReadHookTimeoutMs()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", false))
+                {
+                    int value;
+                    object raw = (key == null) ? null : key.GetValue("LowLevelHooksTimeout");
+                    if (raw != null && int.TryParse(raw.ToString(), out value) && value > 0)
+                    {
+                        return Math.Min(value, MaxHookTimeoutMs);
+                    }
+                }
+            }
+            catch { }
+            return DefaultHookTimeoutMs;
+        }
+
+        private void UninstallHook()
+        {
+            if (_hookId == IntPtr.Zero) return;
+            NativeMethods.UnhookWindowsHookEx(_hookId);
+            _hookId = IntPtr.Zero;
+        }
+
+        private void RepairHook(string reason)
         {
             ResetTransientState();
             UninstallHook();
-            bool ok = Start();
-            _logger.Info("RestartHook ok=" + ok);
-            return ok;
+            bool ok = InstallHook();
+            if (_logger.Enabled) _logger.Info("Hook re-installed (" + reason + ") ok=" + ok);
         }
 
         /// <summary>
-        /// Clears any in-flight chord state, releases virtual Alt if held,
-        /// and immediately restores Windows' ClientAreaAnimation flag.
+        /// The watchdog. Windows calls the hook first and reports the same event to Raw Input
+        /// afterwards, with an identical timestamp. A Raw Input event that is newer than the last
+        /// hook event therefore proves that the hook was skipped.
+        /// Only the time is compared; which key was pressed is never read here.
         /// </summary>
-        public void ResetTransientState()
+        private void CheckHookIsAlive(int rawInputTime)
         {
-            _lWinDown = false;
-            _rWinDown = false;
-            _suppressTabUp = false;
-            _suppressLeftUp = false;
-            _suppressRightUp = false;
-            _suppressCommaUp = false;
-            _suppressPeriodUp = false;
+            // "unchecked" keeps the subtraction correct when the tick counter wraps (every 49 days).
+            int missedByMs = unchecked(rawInputTime - _lastHookEventTime);
+            if (missedByMs <= 0) return;
 
-            CommitWinTabIfActive("ResetTransientState");
-            RestoreAnimationsNow();
+            int now = Environment.TickCount;
+            if (_repairCount > 0 && unchecked(now - _lastWatchdogRepairTime) < MinRepairIntervalMs) return;
+
+            _lastWatchdogRepairTime = now;
+            _repairCount++;
+            RepairHook("watchdog: missed a key event, gap " + missedByMs + " ms");
         }
 
         // ====================================================================
-        // Keyboard hook router (must stay fast and non-blocking)
+        // Keyboard hook (must stay fast: no disk access, no waiting, no SendInput)
         // ====================================================================
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode < 0)
+            if (nCode >= 0)
             {
-                return PassThrough(nCode, wParam, lParam);
+                try
+                {
+                    if (HandleKeyEvent(wParam.ToInt32(), lParam)) return (IntPtr)1; // 1 = hide this key
+                }
+                catch (Exception ex)
+                {
+                    _logger.Info("HookCallback ERROR: " + ex.Message);
+                }
             }
-
-            NativeMethods.KBDLLHOOKSTRUCT keyEvent =
-                (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
-
-            // Always ignore software-injected keys so we never react to our own SendInput calls.
-            if ((keyEvent.flags & NativeMethods.LLKHF_INJECTED) != 0)
-            {
-                return PassThrough(nCode, wParam, lParam);
-            }
-
-            int msg = wParam.ToInt32();
-            bool isDown = (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN);
-            bool isUp = (msg == NativeMethods.WM_KEYUP || msg == NativeMethods.WM_SYSKEYUP);
-            int vk = (int)keyEvent.vkCode;
-
-            // Step 1: Track physical Win press/release and commit Win+Tab on Win release.
-            if (vk == NativeMethods.VK_LWIN || vk == NativeMethods.VK_RWIN)
-            {
-                return HandleWinKey(vk, isDown, isUp, nCode, wParam, lParam);
-            }
-
-            if (!_config.Enabled)
-            {
-                return PassThrough(nCode, wParam, lParam);
-            }
-
-            // Step 2: Read live modifier state for this event.
-            ModifierState mods = ReadModifiers();
-
-            // Step 3: Handle macOS-style Win+Tab -> Alt+Tab.
-            if (_config.EnableWinTabAsAltTab && vk == NativeMethods.VK_TAB)
-            {
-                return HandleTabKey(isDown, isUp, mods, nCode, wParam, lParam);
-            }
-
-            // Step 4: Handle instant desktop switching (skip while Alt+Tab overlay is open).
-            if (!_winTabActive && HandleDesktopSwitchKey(vk, isDown, isUp, mods))
-            {
-                return (IntPtr)1; // Swallowed: we handled this key ourselves.
-            }
-
-            return PassThrough(nCode, wParam, lParam);
-        }
-
-        private IntPtr PassThrough(int nCode, IntPtr wParam, IntPtr lParam)
-        {
             return NativeMethods.CallNextHookEx(_hookId, nCode, wParam, lParam);
         }
 
-        private ModifierState ReadModifiers()
+        // Returns true when the key was ours and must be hidden from other apps.
+        private bool HandleKeyEvent(int message, IntPtr eventData)
         {
-            bool liveLWin = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN);
-            bool liveRWin = NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+            int eventTime = Marshal.ReadInt32(eventData, NativeMethods.HookOffsetTime);
+            _lastHookEventTime = eventTime; // Tells the watchdog the hook is alive
 
-            // When not in Win+Tab mode, refresh our Win flags from Windows to self-heal
-            // in case a Win keyup was ever lost across a UAC prompt or elevated window.
-            if (!_winTabActive)
-            {
-                _lWinDown = liveLWin;
-                _rWinDown = liveRWin;
-            }
-
-            ModifierState state;
-            state.Win = _winTabActive ? (_lWinDown || _rWinDown) : (liveLWin || liveRWin);
-            state.Ctrl = NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL) || NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL);
-            state.Alt = NativeMethods.IsKeyDown(NativeMethods.VK_LMENU) || NativeMethods.IsKeyDown(NativeMethods.VK_RMENU);
-            state.Shift = NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT) || NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT);
-            return state;
-        }
-
-        private IntPtr HandleWinKey(int vk, bool isDown, bool isUp, int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (isDown)
-            {
-                if (vk == NativeMethods.VK_LWIN) _lWinDown = true;
-                else _rWinDown = true;
-
-                // While the Win+Tab overlay is open, swallow repeated Win keydown events
-                // generated by holding the key down so Windows doesn't interrupt the switcher.
-                if (_config.Enabled && _winTabActive)
-                {
-                    return (IntPtr)1;
-                }
-            }
-            else if (isUp)
-            {
-                if (vk == NativeMethods.VK_LWIN) _lWinDown = false;
-                else _rWinDown = false;
-
-                // Releasing the last physical Win key commits the selected window in Alt+Tab.
-                if (_config.Enabled && _winTabActive && !_lWinDown && !_rWinDown)
-                {
-                    CommitWinTabIfActive("Win released -> committed Alt+Tab");
-                    return (IntPtr)1;
-                }
-            }
-
-            return PassThrough(nCode, wParam, lParam);
-        }
-
-        // ====================================================================
-        // Feature 1: macOS-style Win+Tab -> Alt+Tab (physical Alt+Tab unchanged)
-        // ====================================================================
-
-        private IntPtr HandleTabKey(bool isDown, bool isUp, ModifierState mods, int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (isDown)
-            {
-                // Already inside Win+Tab: tap Tab again (with Shift passing through for reverse).
-                if (_winTabActive)
-                {
-                    _suppressTabUp = true;
-                    StepWinTabSwitcher();
-                    return (IntPtr)1;
-                }
-
-                // Starting a new Win+Tab session (ignore Ctrl+Win+Tab or Alt+Tab).
-                if (mods.Win && !mods.Ctrl && !mods.Alt)
-                {
-                    _winTabActive = true;
-                    _suppressTabUp = true;
-                    StartWinTabSwitcher();
-                    return (IntPtr)1;
-                }
-            }
-            else if (isUp && _suppressTabUp)
-            {
-                _suppressTabUp = false;
-                return (IntPtr)1;
-            }
-
-            return PassThrough(nCode, wParam, lParam);
-        }
-
-        private void StartWinTabSwitcher()
-        {
-            List<NativeMethods.INPUT> keys = new List<NativeMethods.INPUT>(5);
-
-            // Press Alt BEFORE releasing Win so Windows treats Win as part of a chord
-            // instead of popping open the Start Menu.
-            keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LMENU, false, false));
-            if (_lWinDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LWIN, true, true));
-            if (_rWinDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_RWIN, true, true));
-            keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_TAB, false, false));
-            keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_TAB, false, true));
-
-            uint sent = NativeMethods.SendKeys(keys.ToArray());
-            _logger.Info("Win+Tab -> Alt+Tab sent=" + sent + "/" + keys.Count);
-        }
-
-        private static void StepWinTabSwitcher()
-        {
-            NativeMethods.SendKeys(new[]
-            {
-                NativeMethods.CreateKeyInput(NativeMethods.VK_TAB, false, false),
-                NativeMethods.CreateKeyInput(NativeMethods.VK_TAB, false, true)
-            });
-        }
-
-        private void CommitWinTabIfActive(string logReason)
-        {
-            if (!_winTabActive) return;
-
-            _winTabActive = false;
-            NativeMethods.SendKeys(new[]
-            {
-                NativeMethods.CreateKeyInput(NativeMethods.VK_LMENU, false, true)
-            });
-            _logger.Info(logReason);
-        }
-
-        // ====================================================================
-        // Feature 2: Instant Virtual Desktop switching
-        // ====================================================================
-
-        /// <summary>
-        /// Returns true when the key event belongs to one of our desktop-switching chords
-        /// and has been swallowed/handled.
-        /// </summary>
-        private bool HandleDesktopSwitchKey(int vk, bool isDown, bool isUp, ModifierState mods)
-        {
-            bool isLeft = (vk == NativeMethods.VK_LEFT);
-            bool isRight = (vk == NativeMethods.VK_RIGHT);
-            bool isComma = (vk == NativeMethods.VK_OEM_COMMA);
-            bool isPeriod = (vk == NativeMethods.VK_OEM_PERIOD);
-
-            if (!isLeft && !isRight && !isComma && !isPeriod)
+            // Skip only the keys we sent ourselves. Keys injected by other tools DO count:
+            // after Win+C, PowerToys re-sends the next key you press while still holding Win.
+            if (Marshal.ReadIntPtr(eventData, NativeMethods.HookOffsetExtraInfo) == NativeMethods.OwnInputTag)
             {
                 return false;
             }
 
-            if (isDown)
+            if (unchecked(Environment.TickCount - eventTime) >= _tooLateMs)
             {
-                // Native shortcut: Ctrl + Win + Left/Right
-                if (_config.EnableCtrlWinArrows && (isLeft || isRight) && mods.Ctrl && mods.Win && !mods.Alt)
-                {
-                    if (isLeft) _suppressLeftUp = true;
-                    else _suppressRightUp = true;
+                // This might have been the Win release that should have let go of Alt.
+                if (_logic.SwitcherOpen) RequestReset();
+                return false;
+            }
 
-                    EnqueueSwitch(vk);
-                    return true;
-                }
+            int vk = Marshal.ReadInt32(eventData, NativeMethods.HookOffsetVkCode);
+            bool isDown = (message == NativeMethods.WM_KEYDOWN || message == NativeMethods.WM_SYSKEYDOWN);
 
-                // Custom shortcut: Win + < / > (and optionally unshifted Win + , / .)
-                if (_config.EnableWinCommaPeriod && (isComma || isPeriod) && mods.Win && !mods.Ctrl && !mods.Alt)
+            if (_busy)
+            {
+                if (vk == NativeMethods.VK_PACKET) return false;
+
+                HeldBackKey key;
+                key.Vk = vk;
+                key.ScanCode = Marshal.ReadInt32(eventData, NativeMethods.HookOffsetScanCode);
+                key.IsExtended = (Marshal.ReadInt32(eventData, NativeMethods.HookOffsetFlags) & NativeMethods.LLKHF_EXTENDED) != 0;
+                key.IsDown = isDown;
+                _heldBackKeys.Enqueue(key);
+                return true;
+            }
+
+            ModifierState held = ReadModifiers();
+            ShortcutAction action = _logic.Decide(vk, isDown, NativeMethods.IsKeyDown(vk), held);
+            if (action == ShortcutAction.PassThrough) return false;
+            if (action == ShortcutAction.Swallow) return true;
+
+            _busy = true;
+            _pendingAction = action;
+            _pendingModifiers = held;
+            if (!NativeMethods.PostMessage(_windowHandle, MsgRunShortcut, IntPtr.Zero, IntPtr.Zero))
+            {
+                RunPendingShortcut(); // Practically impossible, but never leave the keyboard blocked.
+            }
+            return true;
+        }
+
+        // Runs immediately after the hook has returned.
+        private void RunPendingShortcut()
+        {
+            if (!_busy) return;
+            try
+            {
+                Execute(_pendingAction, _pendingModifiers);
+
+                // Now treat the keys that arrived meanwhile as if they had only just been pressed.
+                while (_heldBackKeys.Count > 0)
                 {
-                    if (_config.AllowUnshiftedCommaPeriod || mods.Shift)
+                    HeldBackKey key = _heldBackKeys.Dequeue();
+                    ModifierState held = ReadModifiers();
+                    ShortcutAction action = _logic.Decide(key.Vk, key.IsDown, NativeMethods.IsKeyDown(key.Vk), held);
+                    if (action == ShortcutAction.PassThrough)
                     {
-                        if (isComma) _suppressCommaUp = true;
-                        else _suppressPeriodUp = true;
-
-                        int directionArrow = isComma ? NativeMethods.VK_LEFT : NativeMethods.VK_RIGHT;
-                        _logger.Info("Intercepted Win+" + (isComma ? "Comma" : "Period") + " shift=" + mods.Shift);
-                        EnqueueSwitch(directionArrow);
-                        return true;
+                        NativeMethods.ReplayKey(key.Vk, key.ScanCode, key.IsExtended, !key.IsDown);
+                    }
+                    else
+                    {
+                        Execute(action, held);
                     }
                 }
             }
-            else if (isUp)
+            finally
             {
-                if (isLeft && _suppressLeftUp) { _suppressLeftUp = false; return true; }
-                if (isRight && _suppressRightUp) { _suppressRightUp = false; return true; }
-                if (isComma && _suppressCommaUp) { _suppressCommaUp = false; return true; }
-                if (isPeriod && _suppressPeriodUp) { _suppressPeriodUp = false; return true; }
+                _busy = false;
             }
-
-            return false;
         }
 
-        private void EnqueueSwitch(int arrowVk)
+        private void Execute(ShortcutAction action, ModifierState held)
         {
-            _switchQueue.Enqueue(new SwitchRequest
+            switch (action)
             {
-                ArrowVk = arrowVk,
-                EnqueuedTicks = Stopwatch.GetTimestamp()
-            });
-            _workerSignal.Set();
+                case ShortcutAction.SwitchLeft:
+                    SwitchDesktop(NativeMethods.VK_LEFT, held);
+                    break;
+                case ShortcutAction.SwitchRight:
+                    SwitchDesktop(NativeMethods.VK_RIGHT, held);
+                    break;
+                case ShortcutAction.OpenSwitcher:
+                    Send("Win+Tab opened Alt+Tab", ShortcutLogic.BuildOpenSwitcherSequence(held));
+                    break;
+                case ShortcutAction.StepSwitcher:
+                    Send("Alt+Tab next window", ShortcutLogic.BuildStepSwitcherSequence(held));
+                    break;
+                case ShortcutAction.CommitSwitcher:
+                    Send("Win released, Alt+Tab committed", ShortcutLogic.BuildCommitSwitcherSequence());
+                    break;
+            }
+        }
+
+        // Always asks Windows for the live state, so a key release we never saw (UAC prompt,
+        // Ctrl+Alt+Del, administrator window) can never leave a modifier jammed.
+        private static ModifierState ReadModifiers()
+        {
+            ModifierState held;
+            held.LeftWin = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN);
+            held.RightWin = NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+            held.Ctrl = NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL) || NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL);
+            held.Alt = NativeMethods.IsKeyDown(NativeMethods.VK_LMENU) || NativeMethods.IsKeyDown(NativeMethods.VK_RMENU);
+            held.LeftShift = NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT);
+            held.RightShift = NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT);
+            return held;
+        }
+
+        private uint Send(string description, KeyStep[] steps)
+        {
+            long started = Stopwatch.GetTimestamp();
+            uint sent = NativeMethods.SendKeys(steps);
+            if (_logger.Enabled)
+            {
+                double ms = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
+                _logger.Info(string.Format("{0} sent={1}/{2} in {3:F1} ms", description, sent, steps.Length, ms));
+            }
+            return sent;
         }
 
         // ====================================================================
-        // Background dispatcher & animation flag control
+        // Fallback hotkeys (Win+Shift+, and Win+Shift+.)
         // ====================================================================
 
-        private void WorkerLoop()
+        // RegisterHotKey is handled by the Windows kernel and cannot time out. A healthy hook hides
+        // these keys before the kernel looks at them, so WM_HOTKEY only ever arrives when the hook
+        // missed the key. That is why nothing can fire twice.
+        private void RegisterFallbackHotkeys()
         {
-            while (!_disposed)
-            {
-                int waitMs = ComputeWaitTimeoutMs();
-                _workerSignal.WaitOne(waitMs);
-                if (_disposed) break;
+            UnregisterFallbackHotkeys();
+            if (!_config.Enabled || !_config.EnableWinCommaPeriod) return;
 
-                SwitchRequest request;
-                while (_switchQueue.TryDequeue(out request))
-                {
-                    ExecuteInstantSwitch(request);
-                }
-            }
+            const uint modifiers = NativeMethods.MOD_WIN | NativeMethods.MOD_SHIFT;
+            bool prevOk = NativeMethods.RegisterHotKey(_windowHandle, HotkeyIdPrevDesktop, modifiers, NativeMethods.VK_OEM_COMMA);
+            bool nextOk = NativeMethods.RegisterHotKey(_windowHandle, HotkeyIdNextDesktop, modifiers, NativeMethods.VK_OEM_PERIOD);
+            _logger.Info("Fallback hotkeys: Win+Shift+,=" + prevOk + " Win+Shift+.=" + nextOk);
         }
 
-        // Sleeps indefinitely when idle (0% CPU). While animations are temporarily paused,
-        // wakes up exactly when the restore delay expires.
-        private int ComputeWaitTimeoutMs()
+        private void UnregisterFallbackHotkeys()
         {
-            if (!_animationsSuppressed) return Timeout.Infinite;
-
-            long remainingTicks = Interlocked.Read(ref _restoreAtTicks) - Stopwatch.GetTimestamp();
-            if (remainingTicks <= 0)
-            {
-                RestoreAnimationsNow();
-                return Timeout.Infinite;
-            }
-
-            return (int)Math.Max(1, (remainingTicks * 1000) / Stopwatch.Frequency);
+            NativeMethods.UnregisterHotKey(_windowHandle, HotkeyIdPrevDesktop);
+            NativeMethods.UnregisterHotKey(_windowHandle, HotkeyIdNextDesktop);
         }
 
-        private void ExecuteInstantSwitch(SwitchRequest request)
+        private void OnFallbackHotkey(int hotkeyId)
         {
-            try
-            {
-                PauseAnimationsAndExtendTimer();
-
-                NativeMethods.INPUT[] keys = BuildDesktopSwitchSequence(request.ArrowVk);
-                uint sent = NativeMethods.SendKeys(keys);
-                int count = Interlocked.Increment(ref _switchCount);
-
-                if (_logger.Enabled)
-                {
-                    double latencyMs = ((Stopwatch.GetTimestamp() - request.EnqueuedTicks) * 1000.0) / Stopwatch.Frequency;
-                    _logger.Info(string.Format("Switch vk={0} sent={1}/{2} latency={3:F2}ms",
-                        request.ArrowVk, sent, keys.Length, latencyMs));
-                }
-
-                Action<int> handler = SwitchCountChanged;
-                if (handler != null) handler(count);
-            }
-            catch (Exception ex)
-            {
-                _logger.Info("ExecuteInstantSwitch ERROR: " + ex.Message);
-                RestoreAnimationsNow();
-            }
+            _repairCount++;
+            RepairHook("fallback hotkey: hook missed Win+Shift+,/.");
+            SwitchDesktop(
+                hotkeyId == HotkeyIdPrevDesktop ? NativeMethods.VK_LEFT : NativeMethods.VK_RIGHT,
+                ReadModifiers());
         }
 
-        private void PauseAnimationsAndExtendTimer()
-        {
-            lock (_animationLock)
-            {
-                if (!_animationsSuppressed)
-                {
-                    SetClientAreaAnimation(false, _config.ExplorerOnlyNotify);
-                    _animationsSuppressed = true;
-                }
+        // ====================================================================
+        // Instant desktop switch & animation flag control
+        // ====================================================================
 
-                long delayTicks = ((long)_config.RestoreDelayMs * Stopwatch.Frequency) / 1000;
-                Interlocked.Exchange(ref _restoreAtTicks, Stopwatch.GetTimestamp() + delayTicks);
-            }
+        private void SwitchDesktop(int arrowVk, ModifierState held)
+        {
+            SetClientAreaAnimation(false, _config.ExplorerOnlyNotify);
+            _animationsPaused = true;
+
+            Send(arrowVk == NativeMethods.VK_LEFT ? "Switch left" : "Switch right",
+                ShortcutLogic.BuildSwitchSequence(arrowVk, held));
+            _switchCount++;
+
+            // Re-using the same timer ID restarts the countdown, so rapid taps stay instant.
+            NativeMethods.SetTimer(_windowHandle, RestoreTimerId, (uint)_config.RestoreDelayMs, IntPtr.Zero);
         }
 
-        /// <summary>
-        /// Builds the exact Ctrl + Win + Left/Right sequence expected by Windows.
-        /// Any modifier already held by the user is reused, and Shift is briefly released
-        /// so Win + Shift + , / . does not turn into Ctrl + Win + Shift + Arrow.
-        /// </summary>
-        private static NativeMethods.INPUT[] BuildDesktopSwitchSequence(int arrowVk)
+        private void RestoreAnimationsNow()
         {
-            bool ctrlDown = NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL) || NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL);
-            bool winDown = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) || NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
-            bool lShiftDown = NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT);
-            bool rShiftDown = NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT);
+            NativeMethods.KillTimer(_windowHandle, RestoreTimerId);
+            if (!_animationsPaused) return;
 
-            List<NativeMethods.INPUT> keys = new List<NativeMethods.INPUT>(10);
-
-            if (lShiftDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LSHIFT, false, true));
-            if (rShiftDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_RSHIFT, false, true));
-            if (!ctrlDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LCONTROL, false, false));
-            if (!winDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LWIN, true, false));
-
-            keys.Add(NativeMethods.CreateKeyInput((ushort)arrowVk, true, false));
-            keys.Add(NativeMethods.CreateKeyInput((ushort)arrowVk, true, true));
-
-            if (!winDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LWIN, true, true));
-            if (!ctrlDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LCONTROL, false, true));
-            if (rShiftDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_RSHIFT, false, false));
-            if (lShiftDown) keys.Add(NativeMethods.CreateKeyInput(NativeMethods.VK_LSHIFT, false, false));
-
-            return keys.ToArray();
+            SetClientAreaAnimation(true, _config.ExplorerOnlyNotify);
+            _animationsPaused = false;
         }
 
-        public void RestoreAnimationsNow()
+        // Forgets any half-finished shortcut, lets go of Alt if we were holding it, and turns
+        // app animations back on.
+        private void ResetTransientState()
         {
-            lock (_animationLock)
+            RunPendingShortcut(); // Finish first, so nothing is sent after we have let go
+
+            if (_logic.SwitcherOpen)
             {
-                if (_animationsSuppressed)
-                {
-                    SetClientAreaAnimation(true, _config.ExplorerOnlyNotify);
-                    _animationsSuppressed = false;
-                }
+                Send("Reset: released Alt", ShortcutLogic.BuildCommitSwitcherSequence());
             }
+            _logic.Reset();
+            RestoreAnimationsNow();
         }
 
         /// <summary>
@@ -533,51 +592,17 @@ namespace InstantDesktop
 
             if (!explorerOnlyNotify) return;
 
-            // Optional fallback: notify only Explorer's taskbar window—never HWND_BROADCAST.
+            // Optional fallback: notify only Explorer's taskbar window, never HWND_BROADCAST.
+            // SendNotifyMessage does not wait for Explorer, so it is safe inside the hook.
             IntPtr taskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
             if (taskbar != IntPtr.Zero)
             {
-                UIntPtr result;
-                NativeMethods.SendMessageTimeout(
+                NativeMethods.SendNotifyMessage(
                     taskbar,
                     NativeMethods.WM_SETTINGCHANGE,
                     new UIntPtr(NativeMethods.SPI_SETCLIENTAREAANIMATION),
-                    null,
-                    NativeMethods.SMTO_ABORTIFHUNG,
-                    100,
-                    out result);
+                    IntPtr.Zero);
             }
-        }
-
-        private void UninstallHook()
-        {
-            if (_hookId != IntPtr.Zero)
-            {
-                NativeMethods.UnhookWindowsHookEx(_hookId);
-                _hookId = IntPtr.Zero;
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_disposed) return;
-
-            // 1. Stop new keyboard events from entering before shutting down the worker.
-            UninstallHook();
-
-            // 2. Wake and wait for the dispatcher thread to exit cleanly.
-            _disposed = true;
-            _workerSignal.Set();
-            try
-            {
-                _workerThread.Join(500);
-            }
-            catch { }
-
-            // 3. Guarantee no stuck synthetic keys and restore app animations.
-            ResetTransientState();
-            SetClientAreaAnimation(true, _config.ExplorerOnlyNotify);
-            _workerSignal.Dispose();
         }
     }
 }

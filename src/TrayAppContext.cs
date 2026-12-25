@@ -1,7 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -9,8 +11,9 @@ namespace InstantDesktop
 {
     /// <summary>
     /// Manages the Windows system-tray icon, context menu, startup toggle,
-    /// and system events (lock screen, wake from sleep, exit).
-    /// Runs without showing any main window.
+    /// and session events (lock screen, sign-out, exit).
+    /// Runs without showing any main window. Keyboard work happens on the engine's own
+    /// thread, so nothing in this file can slow down a shortcut.
     /// </summary>
     internal sealed class TrayAppContext : ApplicationContext
     {
@@ -18,12 +21,14 @@ namespace InstantDesktop
         private readonly AsyncLogger _logger;
         private readonly KeyboardHookEngine _engine;
 
-        // Hidden control used solely to update the menu text safely on the UI thread.
+        // Hidden control used solely to hop from the "--quit" signal back to the UI thread.
         private readonly Control _uiThreadHandle;
+        private readonly RegisteredWaitHandle _quitWait;
 
         private readonly ContextMenuStrip _menu;
         private readonly NotifyIcon _trayIcon;
         private readonly ToolStripMenuItem _statusItem;
+        private readonly ToolStripMenuItem _healthItem;
         private readonly ToolStripMenuItem _enabledItem;
         private readonly ToolStripMenuItem _unshiftedItem;
         private readonly ToolStripMenuItem _startupItem;
@@ -32,7 +37,7 @@ namespace InstantDesktop
         private readonly Icon _iconPaused;
         private bool _cleanedUp = false;
 
-        public TrayAppContext(AppConfig config, AsyncLogger logger, KeyboardHookEngine engine)
+        public TrayAppContext(AppConfig config, AsyncLogger logger, KeyboardHookEngine engine, WaitHandle quitSignal)
         {
             _config = config;
             _logger = logger;
@@ -46,21 +51,26 @@ namespace InstantDesktop
             _iconPaused = BuildBadgeIcon(Color.FromArgb(120, 120, 120), false);
 
             _menu = new ContextMenuStrip();
-            _statusItem = new ToolStripMenuItem(FormatStatusText(0)) { Enabled = false };
+            _statusItem = new ToolStripMenuItem(AppInfo.Name) { Enabled = false };
+            _healthItem = new ToolStripMenuItem("Shortcuts") { Enabled = false };
             _menu.Items.Add(_statusItem);
+            _menu.Items.Add(_healthItem);
+            _menu.Opening += delegate { RefreshStatusItems(); };
+            RefreshStatusItems();
             _menu.Items.Add(new ToolStripSeparator());
 
             _enabledItem = AddToggleItem("Enabled", _config.Enabled, OnToggleEnabled);
             AddToggleItem("Win+Tab as Alt+Tab (hold & cycle)", _config.EnableWinTabAsAltTab, delegate(bool isChecked)
             {
                 _config.EnableWinTabAsAltTab = isChecked;
-                if (!isChecked) _engine.ResetTransientState();
+                _engine.RequestApplySettings();
             });
 
             AddToggleItem("Win+</> cycles desktops", _config.EnableWinCommaPeriod, delegate(bool isChecked)
             {
                 _config.EnableWinCommaPeriod = isChecked;
                 _unshiftedItem.Enabled = isChecked;
+                _engine.RequestApplySettings();
             });
 
             _unshiftedItem = AddToggleItem("Also allow unshifted Win+, / Win+.", _config.AllowUnshiftedCommaPeriod, delegate(bool isChecked)
@@ -75,6 +85,7 @@ namespace InstantDesktop
             });
 
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(new ToolStripMenuItem("Repair hook now", null, delegate { _engine.RequestRepair(); }));
             _startupItem = AddManualToggleItem("Start with Windows", IsStartupEnabled(), OnToggleStartup);
             AddToggleItem("Debug logging (async)", _config.DebugLogging, delegate(bool isChecked)
             {
@@ -94,13 +105,17 @@ namespace InstantDesktop
             _trayIcon.DoubleClick += delegate { ToggleMenuItem(_enabledItem, OnToggleEnabled); };
             UpdateTrayAppearance();
 
-            _engine.SwitchCountChanged += OnSwitchCountChanged;
-
-            // Keep state safe across screen locks, sleep/wake, and sign-out.
+            // Keep state safe across screen locks and sign-out. (The engine handles wake-up itself.)
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.SessionEnding += OnSessionEnding;
-            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             Application.ApplicationExit += OnApplicationExit;
+
+            // "InstantDesktop.exe --quit" sets this signal from another process.
+            _quitWait = ThreadPool.RegisterWaitForSingleObject(quitSignal, delegate
+            {
+                try { _uiThreadHandle.BeginInvoke((Action)delegate { OnExit(null, EventArgs.Empty); }); }
+                catch (InvalidOperationException) { } // Already shutting down
+            }, null, Timeout.Infinite, true);
         }
 
         // Creates a checkbox item that flips itself, saves config.ini, and runs your callback.
@@ -134,7 +149,7 @@ namespace InstantDesktop
         {
             _config.Enabled = isEnabled;
             UpdateTrayAppearance();
-            if (!isEnabled) _engine.ResetTransientState();
+            _engine.RequestApplySettings();
         }
 
         private void UpdateTrayAppearance()
@@ -146,43 +161,23 @@ namespace InstantDesktop
                 _config.Enabled ? "Active" : "Paused");
         }
 
-        private static string FormatStatusText(int switchCount)
+        // Runs each time the menu opens, so the numbers are current without any background work.
+        private void RefreshStatusItems()
         {
-            return string.Format("{0} v{1} ({2} switches)", AppInfo.Name, AppInfo.Version, switchCount);
-        }
+            _statusItem.Text = string.Format("{0} v{1} ({2} switches)",
+                AppInfo.Name, AppInfo.Version, _engine.SwitchCount);
 
-        private void OnSwitchCountChanged(int count)
-        {
-            if (_cleanedUp || !_uiThreadHandle.IsHandleCreated) return;
-            try
-            {
-                _uiThreadHandle.BeginInvoke((Action)delegate
-                {
-                    if (!_cleanedUp)
-                    {
-                        _statusItem.Text = FormatStatusText(count);
-                    }
-                });
-            }
-            catch { }
+            if (!_config.Enabled) _healthItem.Text = "Shortcuts: paused";
+            else if (!_engine.IsHookInstalled) _healthItem.Text = "Shortcuts: NOT working (use Repair hook now)";
+            else _healthItem.Text = string.Format("Shortcuts: working (hook refreshed {0}x)", _engine.RepairCount);
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
-            // Release any held synthetic modifier on lock screen, user switch, or RDP disconnect.
-            _engine.ResetTransientState();
-        }
-
-        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
-        {
-            if (e.Mode == PowerModes.Resume)
-            {
-                _engine.RestartHook();
-            }
-            else if (e.Mode == PowerModes.Suspend)
-            {
-                _engine.ResetTransientState();
-            }
+            // Release any held synthetic modifier on lock screen, user switch, or RDP disconnect,
+            // and start with a fresh hook when the user comes back.
+            if (e.Reason == SessionSwitchReason.SessionUnlock) _engine.RequestRepair();
+            else _engine.RequestReset();
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
@@ -255,9 +250,8 @@ namespace InstantDesktop
 
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.SessionEnding -= OnSessionEnding;
-            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             Application.ApplicationExit -= OnApplicationExit;
-            _engine.SwitchCountChanged -= OnSwitchCountChanged;
+            _quitWait.Unregister(null);
 
             _engine.Dispose();
 
@@ -269,13 +263,17 @@ namespace InstantDesktop
             _uiThreadHandle.Dispose();
         }
 
-        // Draws a tiny 16x16 arrow icon (blue when active, gray when paused).
+        // Draws a tiny arrow icon (blue when active, gray when paused) at the exact size the
+        // taskbar uses, so it stays sharp on scaled displays (125%, 150%, ...).
         private static Icon BuildBadgeIcon(Color backgroundColor, bool isActive)
         {
-            using (Bitmap bitmap = new Bitmap(16, 16))
+            int size = SystemInformation.SmallIconSize.Width;
+            using (Bitmap bitmap = new Bitmap(size, size))
             using (Graphics graphics = Graphics.FromImage(bitmap))
             {
                 graphics.Clear(Color.Transparent);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.ScaleTransform(size / 16f, size / 16f); // Coordinates below assume 16x16
                 using (SolidBrush brush = new SolidBrush(backgroundColor))
                 {
                     graphics.FillRectangle(brush, 1, 1, 14, 14);

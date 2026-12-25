@@ -10,8 +10,9 @@ namespace InstantDesktop
     internal static class AppInfo
     {
         public const string Name = "InstantDesktop";
-        public const string Version = "2.1.0";
+        public const string Version = "2.3.0";
         public const string MutexName = "Local\\InstantDesktop_SingleInstance";
+        public const string QuitEventName = "Local\\InstantDesktop_Quit";
         public const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     }
 
@@ -29,11 +30,42 @@ namespace InstantDesktop
         public const int WM_SYSKEYDOWN = 0x0104;     // Key pressed while Alt is held
         public const int WM_SYSKEYUP = 0x0105;       // Key released while Alt is held
         public const int WM_SETTINGCHANGE = 0x001A;  // Tells a window a system setting changed
+        public const int WM_POWERBROADCAST = 0x0218; // Fired on Sleep / Modern Standby wake
+        public const int WM_HOTKEY = 0x0312;         // Fired when a kernel-registered hotkey is pressed
+        public const int WM_INPUT = 0x00FF;          // Raw Input: "a keyboard event happened"
+        public const int WM_TIMER = 0x0113;          // A SetTimer countdown finished
+        public const int WM_APP = 0x8000;            // First ID free for our own private messages
+
+        // --- Power broadcast events (Modern Standby & classic sleep) ---
+        public const int PBT_APMRESUMESUSPEND = 0x0007;
+        public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+
+        // --- RegisterHotKey modifier flags ---
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_WIN = 0x0008;
 
         // --- Hook and system-parameter flags ---
-        public const uint LLKHF_INJECTED = 0x10;             // Set on keys sent by software (SendInput)
         public const uint SPI_SETCLIENTAREAANIMATION = 0x1043; // Controls "Animate controls & elements inside Windows"
-        public const uint SMTO_ABORTIFHUNG = 0x0002;         // Don't wait forever if a target window is frozen
+
+        // --- Raw Input: identifies "all keyboards", delivered even when we are in the background ---
+        private const ushort HID_USAGE_PAGE_GENERIC = 0x01;
+        private const ushort HID_USAGE_GENERIC_KEYBOARD = 0x06;
+        private const uint RIDEV_INPUTSINK = 0x00000100;
+
+        // --- Byte positions inside KBDLLHOOKSTRUCT (the data Windows passes to our hook) ---
+        // Reading the three fields we need directly avoids creating garbage on every keystroke.
+        public const int HookOffsetVkCode = 0;
+        public const int HookOffsetScanCode = 4;
+        public const int HookOffsetFlags = 8;
+        public const int HookOffsetTime = 12;
+        public const int HookOffsetExtraInfo = 16;
+
+        public const int LLKHF_EXTENDED = 0x01;   // Flag: the key is on the "extended" part (arrows, Win, ...)
+        public const int VK_PACKET = 0xE7;        // Not a real key: text typed by an app or on-screen keyboard
+
+        // Every key we send carries this label ("IDSH"), so the hook can recognise and skip its
+        // own keys while still reacting to keys re-sent by tools such as PowerToys.
+        public static readonly IntPtr OwnInputTag = new IntPtr(0x49445348);
 
         // --- Virtual-key codes (US/India QWERTY layout) ---
         public const int VK_TAB = 0x09;
@@ -58,17 +90,6 @@ namespace InstantDesktop
 
         // Signature Windows expects for our low-level keyboard callback function.
         public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-        // Data Windows passes into our keyboard hook for every key press or release.
-        [StructLayout(LayoutKind.Sequential)]
-        public struct KBDLLHOOKSTRUCT
-        {
-            public uint vkCode;
-            public uint scanCode;
-            public uint flags;
-            public uint time;
-            public IntPtr dwExtraInfo;
-        }
 
         // SendInput expects a C union containing MOUSEINPUT, KEYBDINPUT, and HARDWAREINPUT.
         // Even though we only send keyboard events, MOUSEINPUT must be included here so the
@@ -118,6 +139,27 @@ namespace InstantDesktop
             public INPUTUNION u;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
+
         // --- Win32 function imports ---
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -149,13 +191,47 @@ namespace InstantDesktop
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr SendMessageTimeout(
-            IntPtr hWnd, uint msg, UIntPtr wParam, string lParam,
-            uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SendNotifyMessage(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint structSize);
+
+        [DllImport("user32.dll")]
+        public static extern int GetMessageTime();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern int GetMessage(out MSG msg, IntPtr hWnd, uint filterMin, uint filterMax);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr DispatchMessage(ref MSG msg);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern void PostQuitMessage(int exitCode);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr id, uint delayMs, IntPtr callback);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool KillTimer(IntPtr hWnd, UIntPtr id);
 
         // --- Small, readable helpers built on top of the Win32 calls above ---
 
@@ -177,10 +253,16 @@ namespace InstantDesktop
         /// Builds a single keyboard press or release event, including its hardware scan code
         /// so Windows shell shortcuts (like Ctrl+Win+Arrow and Alt+Tab) handle it reliably.
         /// </summary>
-        public static INPUT CreateKeyInput(ushort vk, bool extended, bool keyUp)
+        private static INPUT CreateKeyInput(ushort vk, bool keyUp)
+        {
+            bool isExtended = (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_LWIN || vk == VK_RWIN);
+            return CreateKeyInput(vk, (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC), isExtended, keyUp);
+        }
+
+        private static INPUT CreateKeyInput(ushort vk, ushort scanCode, bool isExtended, bool keyUp)
         {
             uint flags = 0;
-            if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
+            if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
             if (keyUp) flags |= KEYEVENTF_KEYUP;
 
             INPUT input = new INPUT();
@@ -188,19 +270,49 @@ namespace InstantDesktop
             input.u.ki = new KEYBDINPUT
             {
                 wVk = vk,
-                wScan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC),
+                wScan = scanCode,
                 dwFlags = flags,
                 time = 0,
-                dwExtraInfo = IntPtr.Zero
+                dwExtraInfo = OwnInputTag
             };
             return input;
         }
 
         /// <summary>
-        /// Sends a sequence of keyboard events to Windows and returns how many were accepted.
+        /// Asks Windows to post a WM_INPUT message to our window for every keyboard event,
+        /// whichever app is in front.
         /// </summary>
-        public static uint SendKeys(INPUT[] inputs)
+        public static bool ListenForKeyboardActivity(IntPtr hWnd)
         {
+            RAWINPUTDEVICE[] devices = new RAWINPUTDEVICE[1];
+            devices[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
+            devices[0].usUsage = HID_USAGE_GENERIC_KEYBOARD;
+            devices[0].dwFlags = RIDEV_INPUTSINK;
+            devices[0].hwndTarget = hWnd;
+            return RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        }
+
+        /// <summary>
+        /// Sends on a key event that we held back for a moment, exactly as it arrived.
+        /// </summary>
+        public static void ReplayKey(int vk, int scanCode, bool isExtended, bool keyUp)
+        {
+            INPUT[] inputs = new INPUT[1];
+            inputs[0] = CreateKeyInput((ushort)vk, (ushort)scanCode, isExtended, keyUp);
+            SendInput(1, inputs, InputSize);
+        }
+
+        /// <summary>
+        /// Sends a sequence of keyboard events to Windows and returns how many were accepted.
+        /// The whole sequence goes in as one block, so no other key can slip into the middle.
+        /// </summary>
+        public static uint SendKeys(KeyStep[] steps)
+        {
+            INPUT[] inputs = new INPUT[steps.Length];
+            for (int i = 0; i < steps.Length; i++)
+            {
+                inputs[i] = CreateKeyInput((ushort)steps[i].Vk, steps[i].IsUp);
+            }
             return SendInput((uint)inputs.Length, inputs, InputSize);
         }
     }
