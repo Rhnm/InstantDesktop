@@ -113,7 +113,8 @@ namespace InstantDesktop
             {
                 Marshal.PrelinkAll(typeof(NativeMethods));
 
-                Type[] hotTypes = { typeof(KeyboardHookEngine), typeof(ShortcutLogic), typeof(NativeMethods), typeof(AppConfig) };
+                Type[] hotTypes = { typeof(KeyboardHookEngine), typeof(ShortcutLogic), typeof(NativeMethods), typeof(AppConfig),
+                    typeof(DesktopNavigator), typeof(DesktopHistory) };
                 foreach (Type type in hotTypes)
                 {
                     MethodInfo[] methods = type.GetMethods(

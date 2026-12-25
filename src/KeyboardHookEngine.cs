@@ -41,6 +41,7 @@ namespace InstantDesktop
         private const int MsgReset = NativeMethods.WM_APP + 3;
         private const int MsgQuit = NativeMethods.WM_APP + 4;
         private const int MsgRunShortcut = NativeMethods.WM_APP + 5;
+        private const int MsgStepDesktops = NativeMethods.WM_APP + 6;
 
         private const int HotkeyIdPrevDesktop = 1; // Win + Shift + , (Win + <)
         private const int HotkeyIdNextDesktop = 2; // Win + Shift + . (Win + >)
@@ -67,6 +68,7 @@ namespace InstantDesktop
         private readonly AppConfig _config;
         private readonly AsyncLogger _logger;
         private readonly ShortcutLogic _logic;
+        private readonly DesktopNavigator _navigator;
 
         // Keep a field reference to the delegate so the garbage collector never frees it
         // while Windows still holds a pointer to our callback.
@@ -85,6 +87,7 @@ namespace InstantDesktop
         private volatile IntPtr _hookId = IntPtr.Zero;
         private bool _busy = false; // From the moment a shortcut is recognised until its keys are sent
         private ShortcutAction _pendingAction;
+        private int _pendingVk;
         private ModifierState _pendingModifiers;
         private readonly Queue<HeldBackKey> _heldBackKeys = new Queue<HeldBackKey>();
         private bool _animationsPaused = false;
@@ -105,6 +108,8 @@ namespace InstantDesktop
             _config = config;
             _logger = logger;
             _logic = new ShortcutLogic(config);
+            _logic.CanJump = DesktopNavigator.IsSupported();
+            _navigator = new DesktopNavigator(logger, RequestStepDesktops);
             _hookProc = HookCallback;
 
             _inputThread = new Thread(InputThreadMain);
@@ -127,6 +132,7 @@ namespace InstantDesktop
 
             _inputThread.Start();
             _startupFinished.WaitOne();
+            if (_logic.CanJump) _navigator.Start();
             return IsHookInstalled;
         }
 
@@ -154,10 +160,21 @@ namespace InstantDesktop
             PostToInputThread(MsgReset);
         }
 
+        // Called by the navigator when a desktop has no window to jump to. +2 = two to the right.
+        private void RequestStepDesktops(int steps)
+        {
+            PostToInputThread(MsgStepDesktops, steps);
+        }
+
         private void PostToInputThread(int message)
         {
+            PostToInputThread(message, 0);
+        }
+
+        private void PostToInputThread(int message, int value)
+        {
             IntPtr window = _windowHandle;
-            if (window != IntPtr.Zero) NativeMethods.PostMessage(window, message, IntPtr.Zero, IntPtr.Zero);
+            if (window != IntPtr.Zero) NativeMethods.PostMessage(window, message, new IntPtr(value), IntPtr.Zero);
         }
 
         public void Dispose()
@@ -165,6 +182,7 @@ namespace InstantDesktop
             if (_disposed) return;
             _disposed = true;
 
+            _navigator.Dispose();
             PostToInputThread(MsgQuit);
             if (_inputThread.IsAlive) _inputThread.Join(1000);
 
@@ -190,7 +208,7 @@ namespace InstantDesktop
 
             protected override void WndProc(ref Message m)
             {
-                _engine.HandleMessage(m.Msg, m.WParam.ToInt64());
+                _engine.HandleMessage(m.Msg, m.WParam.ToInt64(), m.LParam);
                 base.WndProc(ref m);
             }
         }
@@ -233,12 +251,12 @@ namespace InstantDesktop
             window.DestroyHandle();
         }
 
-        private void HandleMessage(int message, long wParam)
+        private void HandleMessage(int message, long wParam, IntPtr lParam)
         {
             switch (message)
             {
                 case NativeMethods.WM_INPUT:
-                    CheckHookIsAlive(NativeMethods.GetMessageTime());
+                    CheckHookIsAlive(NativeMethods.GetMessageTime(), lParam);
                     break;
 
                 case NativeMethods.WM_HOTKEY:
@@ -258,6 +276,10 @@ namespace InstantDesktop
 
                 case MsgRunShortcut:
                     RunPendingShortcut();
+                    break;
+
+                case MsgStepDesktops:
+                    StepDesktops((int)wParam);
                     break;
 
                 case MsgRepair:
@@ -341,11 +363,14 @@ namespace InstantDesktop
         /// hook event therefore proves that the hook was skipped.
         /// Only the time is compared; which key was pressed is never read here.
         /// </summary>
-        private void CheckHookIsAlive(int rawInputTime)
+        private void CheckHookIsAlive(int rawInputTime, IntPtr rawInput)
         {
             // "unchecked" keeps the subtraction correct when the tick counter wraps (every 49 days).
             int missedByMs = unchecked(rawInputTime - _lastHookEventTime);
             if (missedByMs <= 0) return;
+
+            // Only now, when something looks wrong, check that it was a real key at all.
+            if (!NativeMethods.IsRealKey(rawInput)) return;
 
             int now = Environment.TickCount;
             if (_repairCount > 0 && unchecked(now - _lastWatchdogRepairTime) < MinRepairIntervalMs) return;
@@ -418,6 +443,7 @@ namespace InstantDesktop
 
             _busy = true;
             _pendingAction = action;
+            _pendingVk = vk;
             _pendingModifiers = held;
             if (!NativeMethods.PostMessage(_windowHandle, MsgRunShortcut, IntPtr.Zero, IntPtr.Zero))
             {
@@ -429,10 +455,16 @@ namespace InstantDesktop
         // Runs immediately after the hook has returned.
         private void RunPendingShortcut()
         {
-            if (!_busy) return;
+            if (_busy) RunHoldingBackKeys(delegate { Execute(_pendingAction, _pendingVk, _pendingModifiers); });
+        }
+
+        // Keys that arrive while "work" is sending its own keys are held back, then handled in order.
+        private void RunHoldingBackKeys(Action work)
+        {
+            _busy = true;
             try
             {
-                Execute(_pendingAction, _pendingModifiers);
+                work();
 
                 // Now treat the keys that arrived meanwhile as if they had only just been pressed.
                 while (_heldBackKeys.Count > 0)
@@ -446,7 +478,7 @@ namespace InstantDesktop
                     }
                     else
                     {
-                        Execute(action, held);
+                        Execute(action, key.Vk, held);
                     }
                 }
             }
@@ -456,15 +488,23 @@ namespace InstantDesktop
             }
         }
 
-        private void Execute(ShortcutAction action, ModifierState held)
+        private void Execute(ShortcutAction action, int vk, ModifierState held)
         {
             switch (action)
             {
                 case ShortcutAction.SwitchLeft:
-                    SwitchDesktop(NativeMethods.VK_LEFT, held);
+                    SwitchDesktop(NativeMethods.VK_LEFT, held, 1);
                     break;
                 case ShortcutAction.SwitchRight:
-                    SwitchDesktop(NativeMethods.VK_RIGHT, held);
+                    SwitchDesktop(NativeMethods.VK_RIGHT, held, 1);
+                    break;
+                case ShortcutAction.JumpToDesktop:
+                    PrepareJump();
+                    _navigator.JumpTo(vk - NativeMethods.VK_1 + 1);
+                    break;
+                case ShortcutAction.JumpToLast:
+                    PrepareJump();
+                    _navigator.JumpToLast();
                     break;
                 case ShortcutAction.OpenSwitcher:
                     Send("Win+Tab opened Alt+Tab", ShortcutLogic.BuildOpenSwitcherSequence(held));
@@ -486,7 +526,8 @@ namespace InstantDesktop
             held.LeftWin = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN);
             held.RightWin = NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
             held.Ctrl = NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL) || NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL);
-            held.Alt = NativeMethods.IsKeyDown(NativeMethods.VK_LMENU) || NativeMethods.IsKeyDown(NativeMethods.VK_RMENU);
+            held.LeftAlt = NativeMethods.IsKeyDown(NativeMethods.VK_LMENU);
+            held.RightAlt = NativeMethods.IsKeyDown(NativeMethods.VK_RMENU);
             held.LeftShift = NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT);
             held.RightShift = NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT);
             return held;
@@ -532,25 +573,45 @@ namespace InstantDesktop
         {
             _repairCount++;
             RepairHook("fallback hotkey: hook missed Win+Shift+,/.");
-            SwitchDesktop(
-                hotkeyId == HotkeyIdPrevDesktop ? NativeMethods.VK_LEFT : NativeMethods.VK_RIGHT,
-                ReadModifiers());
+            StepDesktops(hotkeyId == HotkeyIdPrevDesktop ? -1 : 1);
         }
 
         // ====================================================================
         // Instant desktop switch & animation flag control
         // ====================================================================
 
-        private void SwitchDesktop(int arrowVk, ModifierState held)
+        private void SwitchDesktop(int arrowVk, ModifierState held, int count)
+        {
+            PauseAnimations();
+            Send(arrowVk == NativeMethods.VK_LEFT ? "Switch left" : "Switch right",
+                ShortcutLogic.BuildSwitchSequence(arrowVk, held, count));
+            _switchCount++;
+            PauseAnimations(); // Restart the countdown, in case sending took a while
+        }
+
+        // A switch that was not started by the hook (fallback hotkey, or a jump to an empty desktop).
+        private void StepDesktops(int steps)
+        {
+            RunPendingShortcut();
+            RunHoldingBackKeys(delegate
+            {
+                SwitchDesktop(steps < 0 ? NativeMethods.VK_LEFT : NativeMethods.VK_RIGHT, ReadModifiers(), Math.Abs(steps));
+            });
+        }
+
+        private void PrepareJump()
+        {
+            PauseAnimations();
+            Send("Jump requested", ShortcutLogic.BuildUnusedKeyTap());
+            _switchCount++;
+        }
+
+        // Turns the slide animation off and (re)starts the countdown that turns it on again.
+        // Re-using the same timer ID restarts it, so rapid taps stay instant.
+        private void PauseAnimations()
         {
             SetClientAreaAnimation(false, _config.ExplorerOnlyNotify);
             _animationsPaused = true;
-
-            Send(arrowVk == NativeMethods.VK_LEFT ? "Switch left" : "Switch right",
-                ShortcutLogic.BuildSwitchSequence(arrowVk, held));
-            _switchCount++;
-
-            // Re-using the same timer ID restarts the countdown, so rapid taps stay instant.
             NativeMethods.SetTimer(_windowHandle, RestoreTimerId, (uint)_config.RestoreDelayMs, IntPtr.Zero);
         }
 

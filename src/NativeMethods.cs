@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace InstantDesktop
 {
@@ -10,7 +11,7 @@ namespace InstantDesktop
     internal static class AppInfo
     {
         public const string Name = "InstantDesktop";
-        public const string Version = "2.3.0";
+        public const string Version = "2.4.0";
         public const string MutexName = "Local\\InstantDesktop_SingleInstance";
         public const string QuitEventName = "Local\\InstantDesktop_Quit";
         public const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -81,6 +82,17 @@ namespace InstantDesktop
         public const int VK_RMENU = 0xA5;       // Right Alt
         public const int VK_OEM_COMMA = 0xBC;   // ',' / '<' key
         public const int VK_OEM_PERIOD = 0xBE;  // '.' / '>' key
+        public const int VK_1 = 0x31;           // Number row; 2 to 9 follow directly after it
+        public const int VK_9 = 0x39;
+        public const int VK_OEM_3 = 0xC0;       // '`' / '~' key, left of 1
+        public const int VK_UNUSED = 0xE8;      // Not on any keyboard and ignored by apps
+
+        // --- Finding and activating windows ---
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const uint REG_NOTIFY_CHANGE_LAST_SET = 0x00000004;
 
         // --- SendInput constants ---
         private const uint INPUT_KEYBOARD = 1;
@@ -140,6 +152,29 @@ namespace InstantDesktop
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTHEADER
+        {
+            public uint Type;
+            public uint Size;
+            public IntPtr Device;
+            public IntPtr WParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWKEYBOARDINPUT
+        {
+            public RAWINPUTHEADER Header;
+            public ushort MakeCode;
+            public ushort Flags;
+            public ushort Reserved;
+            public ushort VKey;
+            public uint Message;
+            public uint ExtraInformation;
+            private long _spare1; // Room for the larger mouse variant of the same Windows structure
+            private long _spare2;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
         {
             public ushort usUsagePage;
@@ -194,6 +229,35 @@ namespace InstantDesktop
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SendNotifyMessage(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
 
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int index);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("advapi32.dll")]
+        public static extern int RegNotifyChangeKeyValue(
+            SafeRegistryHandle key, [MarshalAs(UnmanagedType.Bool)] bool watchSubtree, uint filter,
+            SafeWaitHandle signal, [MarshalAs(UnmanagedType.Bool)] bool asynchronous);
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
@@ -212,6 +276,10 @@ namespace InstantDesktop
 
         [DllImport("user32.dll")]
         public static extern int GetMessageTime();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetRawInputData(
+            IntPtr rawInput, uint command, out RAWKEYBOARDINPUT data, ref uint size, uint headerSize);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern int GetMessage(out MSG msg, IntPtr hWnd, uint filterMin, uint filterMax);
@@ -255,7 +323,7 @@ namespace InstantDesktop
         /// </summary>
         private static INPUT CreateKeyInput(ushort vk, bool keyUp)
         {
-            bool isExtended = (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_LWIN || vk == VK_RWIN);
+            bool isExtended = (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_LWIN || vk == VK_RWIN || vk == VK_RMENU);
             return CreateKeyInput(vk, (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC), isExtended, keyUp);
         }
 
@@ -276,6 +344,23 @@ namespace InstantDesktop
                 dwExtraInfo = OwnInputTag
             };
             return input;
+        }
+
+        /// <summary>
+        /// Some keyboards add phantom codes, for example around Print Screen and the arrow keys.
+        /// Raw Input reports them with key code 255, and a keyboard hook may never see them.
+        /// If the event cannot be read we answer "real", so a dead hook is never overlooked.
+        /// </summary>
+        public static bool IsRealKey(IntPtr rawInput)
+        {
+            const uint RID_INPUT = 0x10000003;
+            const uint Failed = 0xFFFFFFFF;
+
+            RAWKEYBOARDINPUT data;
+            uint size = (uint)Marshal.SizeOf(typeof(RAWKEYBOARDINPUT));
+            uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            if (GetRawInputData(rawInput, RID_INPUT, out data, ref size, headerSize) == Failed) return true;
+            return data.VKey < 255;
         }
 
         /// <summary>
